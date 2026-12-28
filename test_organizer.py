@@ -752,6 +752,50 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         organizer.run_undo(cmt_hist, undo_all=False, log_path=cmt_log)
         assert cmt_src.exists() and cmt_src.read_text(encoding="utf-8") == "MOVED_BUT_PENDING_COMMIT"
 
+        # 크래시 회귀 테스트 12: Undo가 원본을 .sfo_claim_*.tmp로 바꾼 직후 자식 프로세스 강제 종료 -> 다음 Undo에서 복구
+        uc_dir = tmp_path / "undo_crash_after_claim"
+        uc_watch = uc_dir / "Downloads"
+        uc_target = uc_dir / "Sorted"
+        uc_watch.mkdir(parents=True)
+        uc_cfg = dict(base_cfg)
+        uc_cfg["watch_dir"] = str(uc_watch)
+        uc_cfg["target_root"] = str(uc_target)
+        uc_hist = uc_dir / organizer.HISTORY_FILENAME
+        uc_log = uc_dir / organizer.LOG_FILENAME
+        uc_clf = organizer.HybridClassifier(uc_cfg, force_no_ai=True, log_path=uc_log)
+
+        uc_src = uc_watch / "견적서_언두크래시.txt"
+        uc_src.write_text("MUST_SURVIVE_UNDO_CRASH", encoding="utf-8")
+        uc_rec = organizer.process_file(
+            uc_src, uc_cfg, uc_clf, uc_hist, "b-uc", dry_run=False, log_path=uc_log
+        )
+        assert uc_rec is not None
+        uc_dst = Path(uc_rec["dst"])
+
+        kill_after_claim_code = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+            "import organizer\n"
+            "orig_rename = os.rename\n"
+            "def rename_then_kill(s, d):\n"
+            "    orig_rename(s, d)\n"
+            "    if Path(d).name.startswith('.sfo_claim_'):\n"
+            "        os._exit(137)\n"
+            "os.rename = rename_then_kill\n"
+            f"organizer.run_undo(Path({str(uc_hist)!r}), undo_all=False, log_path=Path({str(uc_log)!r}))\n"
+        )
+        uc_child = subprocess.run([sys.executable, "-X", "utf8", "-c", kill_after_claim_code], timeout=15)
+        assert uc_child.returncode == 137
+        assert not uc_dst.exists(), "원본은 .sfo_claim_*.tmp로 선점된 상태여야 함"
+        assert list(uc_dst.parent.glob(".sfo_claim_*.tmp"))
+
+        # 다음 실행에서 --undo: 임시 파일을 찾아 원래 다운로드 폴더로 완전 복구해야 함
+        organizer.run_undo(uc_hist, undo_all=False, log_path=uc_log)
+        assert uc_src.exists() and uc_src.read_text(encoding="utf-8") == "MUST_SURVIVE_UNDO_CRASH"
+        assert not list(uc_dst.parent.glob(".sfo_claim_*.tmp"))
+        assert organizer._read_history_entries(uc_hist) == []
+
 
 def _find_korean_font() -> str | None:
     candidates = [

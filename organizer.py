@@ -783,6 +783,7 @@ def _safe_move_no_overwrite(
     conflict_suffix: str = "",
     before_claim: Callable[[Path], None] | None = None,
     expected_sha256: str | None = None,
+    claim_path: Path | None = None,
 ) -> tuple[Path, bool]:
     """원본을 먼저 전용 임시 경로로 원자적 선점(os.rename)한 뒤 검증·이동해 공개 경로 삭제와 덮어쓰기를 모두 차단합니다."""
     desired_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -793,9 +794,11 @@ def _safe_move_no_overwrite(
     # 1) expected_sha256 검증이 필요한 경우, 먼저 os.rename으로 원본을 우리 전용 경로(.sfo_claim_*)로 원자적 분리.
     #    이 시점 이후로는 공개 경로(src_file)를 절대 unlink하지 않으므로, 새로 들어온 다른 파일을 삭제할 수 없음.
     if expected_sha256 is not None:
-        claim_path = src_file.parent / f".sfo_claim_{uuid.uuid4().hex[:10]}.tmp"
-        os.rename(str(src_file), str(claim_path))
-        claimed_tmp = claim_path
+        target_claim = claim_path if claim_path is not None else (
+            src_file.parent / f".sfo_claim_{uuid.uuid4().hex[:10]}.tmp"
+        )
+        os.rename(str(src_file), str(target_claim))
+        claimed_tmp = target_claim
 
     move_source = claimed_tmp if claimed_tmp is not None else src_file
 
@@ -926,6 +929,40 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                     else:
                         fixed += 1
                         log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
+            elif rec.get("status") == "undoing":
+                # Undo 도중 강제 종료된 기록 복구: 선점 임시 파일(.sfo_claim_*)이 남아 있으면 원위치로 되돌리거나 경로 유지
+                claim_raw = rec.get("undo_claim_path")
+                claim_p = Path(claim_raw) if claim_raw else None
+                dst = Path(rec.get("dst", ""))
+
+                if claim_p is not None and claim_p.exists():
+                    # 원래 dst가 비어 있으면 덮어쓰기 없이 복귀, 새 파일이 이미 있으면 claim_p를 dst로 유지해 다음 Undo로 복구
+                    restored_to_dst = False
+                    if not dst.exists():
+                        try:
+                            restored_to_dst = _publish_staged_no_overwrite(claim_p, dst)
+                        except OSError:
+                            restored_to_dst = False
+                    if not restored_to_dst:
+                        rec["dst"] = str(claim_p.resolve())
+                    rec["status"] = "committed"
+                    rec.pop("undo_claim_path", None)
+                    reconciled.append(rec)
+                    fixed += 1
+                    log_message(
+                        f"[이력복구] 중단된 되돌리기 임시 파일 복구 완료: {Path(rec['dst']).name}",
+                        log_path,
+                    )
+                elif dst.exists():
+                    # 임시 경로로 바꾸기 전에 종료된 경우 -> 정상 committed로 복원
+                    rec["status"] = "committed"
+                    rec.pop("undo_claim_path", None)
+                    reconciled.append(rec)
+                    fixed += 1
+                    log_message(f"[이력복구] 미시작 되돌리기 기록 복원: {dst.name}", log_path)
+                else:
+                    # 복구 완료 후 이력 정리 전에 종료된 경우 -> 완료된 undoing 기록 정리
+                    fixed += 1
             else:
                 reconciled.append(rec)
 
@@ -1254,12 +1291,32 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
         remaining = preserved_review + remaining_undoable
 
         restored = 0
-        for entry in to_undo:
+        # 현재 실행 중인 Undo 배치가 강제 종료돼도 복구할 수 있도록 각 항목의 선점 경로를 이동 전에 이력에 기록
+        pending_undo_map = {id(e): e for e in to_undo}
+        for idx, entry in enumerate(to_undo):
             src = Path(entry["src"])
             dst = Path(entry["dst"])
             if dst.exists():
                 expected_sha = entry.get("src_sha256")
-                # 단일 파일 객체 고정(claim) + 해시 검증 + 원자적 이동을 한 번에 수행해 TOCTOU 제거
+                claim_path: Path | None = None
+                if expected_sha is not None:
+                    claim_path = dst.parent / f".sfo_claim_{uuid.uuid4().hex[:10]}.tmp"
+                    undoing_entry = dict(entry)
+                    undoing_entry["status"] = "undoing"
+                    undoing_entry["undo_claim_path"] = str(claim_path.resolve())
+                    # 아직 처리되지 않은 나머지 배치 항목들과 함께 원자적으로 이력 선기록
+                    in_progress_snapshot = remaining + list(reversed(to_undo[idx + 1 :])) + [undoing_entry]
+                    try:
+                        _write_history_entries(history_path, in_progress_snapshot)
+                    except OSError as exc:
+                        remaining.append(entry)
+                        log_message(
+                            f"[복구중단] 이력 파일 기록 실패로 복구를 중단했습니다({dst.name}): {exc}",
+                            log_path,
+                        )
+                        continue
+
+                # 전용 경로 선점(os.rename) + 해시 검증 + 원자적 이동 수행
                 try:
                     restore_target, had_conflict = _safe_move_no_overwrite(
                         dst,
@@ -1269,13 +1326,25 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
                             history_path, cand, fingerprint_source=_d
                         ),
                         expected_sha256=expected_sha,
+                        claim_path=claim_path,
                     )
                 except HashMismatchError:
                     review_entry = dict(entry)
                     review_entry["status"] = "needs_review"
+                    review_entry.pop("undo_claim_path", None)
                     remaining.append(review_entry)
                     log_message(
                         f"[복구보류-해시불일치] 목적지 파일이 원본과 달라 이동을 보류하고 이력을 보존합니다: {dst.name}",
+                        log_path,
+                    )
+                    continue
+                except OSError as exc:
+                    keep_entry = dict(entry)
+                    keep_entry["status"] = "committed"
+                    keep_entry.pop("undo_claim_path", None)
+                    remaining.append(keep_entry)
+                    log_message(
+                        f"[복구실패] {dst.name} 복구 중 오류 발생(이력 보존): {exc}",
                         log_path,
                     )
                     continue
