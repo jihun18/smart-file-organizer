@@ -944,6 +944,8 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                         except OSError:
                             restored_to_dst = False
                     if not restored_to_dst:
+                        if rec.get("ledger_csv") and not rec.get("ledger_dst"):
+                            rec["ledger_dst"] = str(dst.resolve())
                         rec["dst"] = str(claim_p.resolve())
                     rec["status"] = "committed"
                     rec.pop("undo_claim_path", None)
@@ -961,7 +963,15 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                     fixed += 1
                     log_message(f"[이력복구] 미시작 되돌리기 기록 복원: {dst.name}", log_path)
                 else:
-                    # 복구 완료 후 이력 정리 전에 종료된 경우 -> 완료된 undoing 기록 정리
+                    # 복구 완료 후 이력 정리 전에 종료된 경우 -> 가계부 CSV 및 완료된 undoing 기록 정리
+                    ledger_csv_raw = rec.get("ledger_csv")
+                    if ledger_csv_raw:
+                        ledger_target = Path(rec.get("ledger_dst") or rec.get("dst", ""))
+                        if remove_receipt_csv_entry(Path(ledger_csv_raw), ledger_target):
+                            log_message(
+                                f"[가계부정리] 중단된 되돌리기 영수증 기록 제거: {ledger_target.name}",
+                                log_path,
+                            )
                     fixed += 1
             else:
                 reconciled.append(rec)
@@ -1369,8 +1379,12 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
 
                 ledger_csv_raw = entry.get("ledger_csv")
                 if ledger_csv_raw:
-                    if remove_receipt_csv_entry(Path(ledger_csv_raw), dst):
-                        log_message(f"[가계부정리] 되돌린 영수증 기록 제거: {dst.name}", log_path)
+                    ledger_target = Path(entry.get("ledger_dst") or entry["dst"])
+                    removed = remove_receipt_csv_entry(Path(ledger_csv_raw), ledger_target)
+                    if not removed and ledger_target != dst:
+                        removed = remove_receipt_csv_entry(Path(ledger_csv_raw), dst)
+                    if removed:
+                        log_message(f"[가계부정리] 되돌린 영수증 기록 제거: {ledger_target.name}", log_path)
             else:
                 log_message(f"[건너뜀] 파일이 이미 이동되었거나 삭제됨: {dst}", log_path)
 

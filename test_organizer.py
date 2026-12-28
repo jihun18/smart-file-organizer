@@ -849,6 +849,56 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         assert not list(en_dst.parent.glob(".sfo_claim_*.tmp"))
         assert organizer._read_history_entries(en_hist) == []
 
+        # 크래시 회귀 테스트 14: 영수증 Undo 중 ENOSPC + 반환 실패 후 src/dst 양쪽에 새 파일이 생긴 복합 충돌 -> 재시도 시 파일 복구 + 가계부 CSV 이전 행 제거
+        rc_dir = tmp_path / "undo_receipt_double_collision"
+        rc_watch = rc_dir / "Downloads"
+        rc_target = rc_dir / "Sorted"
+        rc_watch.mkdir(parents=True)
+        rc_cfg = dict(base_cfg)
+        rc_cfg["watch_dir"] = str(rc_watch)
+        rc_cfg["target_root"] = str(rc_target)
+        rc_hist = rc_dir / organizer.HISTORY_FILENAME
+        rc_log = rc_dir / organizer.LOG_FILENAME
+        rc_clf = organizer.HybridClassifier(rc_cfg, force_no_ai=True, log_path=rc_log)
+
+        rc_src = rc_watch / "카드영수증_복합충돌.txt"
+        rc_src.write_text("2026-12-26 영수증 합계: 22,000원", encoding="utf-8")
+        rc_rec = organizer.process_file(
+            rc_src, rc_cfg, rc_clf, rc_hist, "b-rc", dry_run=False, log_path=rc_log
+        )
+        assert rc_rec is not None
+        rc_dst = Path(rc_rec["dst"])
+        rc_csv = rc_target / "가계부_영수증.csv"
+        assert rc_csv.exists()
+        with rc_csv.open("r", encoding="utf-8-sig", newline="") as f:
+            rc_rows_before = list(csv.reader(f))
+        assert len(rc_rows_before) == 2 and rc_rows_before[1][2] == "22000"
+
+        with (
+            patch("organizer.os.link", side_effect=fail_link_enospc),
+            patch("organizer._stage_copy_to_temp", side_effect=fail_stage_enospc),
+            patch("organizer._return_claimed_file", side_effect=fail_return_claimed),
+        ):
+            organizer.run_undo(rc_hist, undo_all=False, log_path=rc_log)
+
+        # 원본은 .sfo_claim_*.tmp에 남아 있고, 그 사이에 다운로드 폴더(src)와 정리 폴더(dst) 양쪽에 같은 이름의 새 파일 생성
+        assert len(list(rc_dst.parent.glob(".sfo_claim_*.tmp"))) == 1
+        rc_src.write_text("NEW_DOWNLOAD_RECEIPT", encoding="utf-8")
+        rc_dst.write_text("NEW_SORTED_RECEIPT", encoding="utf-8")
+
+        # 오류 해소 후 재시도: 두 새 파일은 보존되고 이전 영수증은 _복구 이름으로 돌아오며 가계부 CSV 이전 행도 제거되어야 함
+        organizer.run_undo(rc_hist, undo_all=False, log_path=rc_log)
+        rc_recovered = rc_watch / "카드영수증_복합충돌_복구.txt"
+        assert rc_src.read_text(encoding="utf-8") == "NEW_DOWNLOAD_RECEIPT"
+        assert rc_dst.read_text(encoding="utf-8") == "NEW_SORTED_RECEIPT"
+        assert rc_recovered.exists() and rc_recovered.read_text(encoding="utf-8") == "2026-12-26 영수증 합계: 22,000원"
+        assert not list(rc_dst.parent.glob(".sfo_claim_*.tmp"))
+        assert organizer._read_history_entries(rc_hist) == []
+        with rc_csv.open("r", encoding="utf-8-sig", newline="") as f:
+            rc_rows_after = list(csv.reader(f))
+        assert len(rc_rows_after) == 1, f"복합 충돌 Undo 후 가계부 CSV 이전 행이 남아 있음: {rc_rows_after}"
+
+
 
 def _find_korean_font() -> str | None:
     candidates = [
