@@ -8,7 +8,7 @@ python -m venv .venv
 if errorlevel 1 (
     echo.
     echo [ERROR] Python 3.10+ not found in PATH.
-    echo Install Python from https://www.python.org/downloads/ and check "Add python.exe to PATH".
+    echo Install Python from https://www.python.org/downloads/ and check Add python.exe to PATH.
     pause
     exit /b 1
 )
@@ -22,5 +22,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo [DONE] Setup complete! Now run #2 (dry-run preview).
+echo [DONE] Setup complete! Now run script #2.
 pause
