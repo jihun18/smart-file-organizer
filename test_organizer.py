@@ -1,4 +1,4 @@
-"""전체 기능(문서 추출, 파일명 정돈, 하이브리드 분류, OCR 이미지 영수증, 가계부 CSV, 되돌리기, 트레이 아이콘) 검증."""
+"""전체 기능 및 P0/P1 안전성 회귀 테스트 (충돌 보존 Undo, 감시 중 Undo 억제, 이력 선기록, 동점 처리, AI 검증, 가계부 동기화, 실제 OCR)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from docx import Document
 import openpyxl
-from PIL import Image
+from PIL import Image, ImageDraw
 from pptx import Presentation
 
 import organizer
@@ -55,6 +55,244 @@ def _create_dummy_image(path: Path) -> None:
     Image.new("RGB", (40, 40), color=(240, 240, 240)).save(str(path))
 
 
+def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        watch_dir = tmp_path / "Downloads"
+        target_root = tmp_path / "Sorted"
+        history_path = tmp_path / "history.jsonl"
+        log_path = tmp_path / "organizer.log"
+        watch_dir.mkdir()
+
+        cfg = dict(base_cfg)
+        cfg["watch_dir"] = str(watch_dir)
+        cfg["target_root"] = str(target_root)
+
+        classifier_no_ai = organizer.HybridClassifier(cfg, force_no_ai=True, log_path=log_path)
+
+        # P0-1: 되돌리기 시 원래 경로에 새 파일이 있으면 덮어쓰지 않고 양쪽 보존
+        orig_file = watch_dir / "견적서_샘플.txt"
+        orig_file.write_text("OLD_CONTENT", encoding="utf-8")
+        organizer.run_once(cfg, classifier_no_ai, history_path, dry_run=False, log_path=log_path)
+        assert not orig_file.exists()
+
+        # 같은 이름으로 새 파일 생성
+        orig_file.write_text("NEW_IMPORTANT_CONTENT", encoding="utf-8")
+        organizer.run_undo(history_path, undo_all=False, log_path=log_path)
+
+        assert orig_file.read_text(encoding="utf-8") == "NEW_IMPORTANT_CONTENT"
+        restored_copy = watch_dir / "견적서_샘플_복구.txt"
+        assert restored_copy.exists()
+        assert restored_copy.read_text(encoding="utf-8") == "OLD_CONTENT"
+
+        # P0-2: 방금 복구된 파일은 실시간 감시기 이벤트에서 억제되어야 함
+        assert organizer.is_undo_suppressed(history_path, restored_copy)
+        handler = organizer.DownloadEventHandler(
+            cfg, classifier_no_ai, history_path, dry_run=False, log_path=log_path
+        )
+        handler._handle(restored_copy)
+        assert restored_copy.exists(), "복구된 파일이 감시기에 의해 재이동되면 안 됨"
+
+        # 정리 후 다음 테스트 준비
+        orig_file.unlink()
+        restored_copy.unlink()
+
+        # P0-3: 이력 파일 기록 불가 시 파일 이동을 중단하고 원본을 보존해야 함
+        unwritable_history = tmp_path / "history_as_dir"
+        unwritable_history.mkdir()
+        keep_file = watch_dir / "견적서_보존.txt"
+        keep_file.write_text("KEEP_ME", encoding="utf-8")
+        rec = organizer.process_file(
+            src=keep_file,
+            cfg=cfg,
+            classifier=classifier_no_ai,
+            history_path=unwritable_history,
+            batch_id="b-err",
+            dry_run=False,
+            log_path=log_path,
+        )
+        assert rec is None
+        assert keep_file.exists(), "이력 저장 실패 시 원본 파일이 이동되면 안 됨"
+        keep_file.unlink()
+
+        # P1-2: 미리보기(dry-run)에서 이름 충돌 파일이 서로 다른 최종 경로(_2)로 표시되어야 함
+        dup1 = watch_dir / "견적서_중복.txt"
+        dup2 = watch_dir / "견적서_중복 (1).txt"
+        dup1.write_text("A", encoding="utf-8")
+        dup2.write_text("B", encoding="utf-8")
+        reserved: set[Path] = set()
+        r1 = organizer.process_file(
+            dup1, cfg, classifier_no_ai, history_path, "dry", dry_run=True, reserved_paths=reserved
+        )
+        r2 = organizer.process_file(
+            dup2, cfg, classifier_no_ai, history_path, "dry", dry_run=True, reserved_paths=reserved
+        )
+        assert r1 is not None and r2 is not None
+        assert r1["dst"] != r2["dst"]
+        assert r2["dst"].endswith("_2.txt")
+        dup1.unlink()
+        dup2.unlink()
+
+        # P1-3: 되돌리기 시 가계부 CSV에서 이전 항목 제거 + 재정리 시 새 금액(19,000원) 반영
+        receipt = watch_dir / "카드영수증.txt"
+        receipt.write_text("2026-12-21 영수증 합계: 12,000원", encoding="utf-8")
+        organizer.run_once(cfg, classifier_no_ai, history_path, dry_run=False, log_path=log_path)
+        csv_path = target_root / "가계부_영수증.csv"
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        assert len(rows) == 2 and rows[1][2] == "12000"
+
+        organizer.run_undo(history_path, undo_all=False, log_path=log_path)
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        assert len(rows) == 1, "되돌리기 후 가계부 CSV 항목이 제거되어야 함"
+
+        receipt.write_text("2026-12-22 영수증 합계: 19,000원", encoding="utf-8")
+        organizer.run_once(cfg, classifier_no_ai, history_path, dry_run=False, log_path=log_path)
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        assert len(rows) == 2 and rows[1][2] == "19000"
+        organizer.run_undo(history_path, undo_all=False, log_path=log_path)
+        receipt.unlink()
+
+        # 규칙 동점 처리: "계약서 작성 가이드"는 동점이므로 임의 분류 대신 확인필요로 이동
+        tie_file = watch_dir / "계약서 작성 가이드.txt"
+        tie_file.write_text("내용 없음", encoding="utf-8")
+        tie_res = classifier_no_ai.classify(tie_file)
+        assert tie_res.category == cfg["unsorted_folder"]
+        assert "동점" in tie_res.reason
+        tie_file.unlink()
+
+        # AI 응답 검증: JSON 배열, NaN 확신도, 확신도 누락 모두 안전하게 확인필요 처리
+        classifier_ai = organizer.HybridClassifier(cfg, force_no_ai=False, log_path=log_path)
+        classifier_ai._ollama_checked = True
+        classifier_ai._ollama_available = True
+        memo = watch_dir / "random_memo.txt"
+        memo.write_text("냉장고 정리하고 산책 다녀옴", encoding="utf-8")
+
+        for bad_payload in [
+            "[1, 2, 3]",
+            json.dumps({"category": "일상/여행_예약", "confidence": "NaN"}),
+            json.dumps({"category": "일상/여행_예약"}),  # confidence 누락
+        ]:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {"response": bad_payload}
+            with patch("organizer.requests.post", return_value=mock_resp):
+                res = classifier_ai.classify(memo)
+            assert res.category == cfg["unsorted_folder"]
+
+        # 크래시 복구 시나리오 A (pending 기록 직후, 이동 전 강제 종료)
+        crash_src_a = watch_dir / "crash_before_move.txt"
+        crash_dst_a = target_root / "업무/견적_계약/2026-12-28_crash_before_move.txt"
+        crash_src_a.write_text("before move", encoding="utf-8")
+        crash_hist = tmp_path / "crash_history.jsonl"
+        organizer.append_history(
+            crash_hist,
+            {
+                "op_id": "op-a",
+                "status": "pending",
+                "batch_id": "b-crash-a",
+                "src": str(crash_src_a.resolve()),
+                "dst": str(crash_dst_a.resolve()),
+            },
+        )
+        organizer.reconcile_history(crash_hist, log_path=log_path)
+        assert organizer._read_history_entries(crash_hist) == [], "이동 전 중단 pending은 제거되어야 함"
+        assert crash_src_a.exists()
+
+        # 크래시 복구 시나리오 B (이동 완료 직후, committed 갱신 전 강제 종료)
+        crash_src_b = watch_dir / "crash_after_move.txt"
+        crash_dst_b = target_root / "업무/견적_계약/2026-12-28_crash_after_move.txt"
+        crash_dst_b.parent.mkdir(parents=True, exist_ok=True)
+        crash_dst_b.write_text("after move", encoding="utf-8")
+        organizer.append_history(
+            crash_hist,
+            {
+                "op_id": "op-b",
+                "status": "pending",
+                "batch_id": "b-crash-b",
+                "src": str(crash_src_b.resolve()),
+                "dst": str(crash_dst_b.resolve()),
+            },
+        )
+        organizer.run_undo(crash_hist, undo_all=False, log_path=log_path)
+        assert crash_src_b.exists() and not crash_dst_b.exists(), "이동 후 미확정 기록도 복구되어야 함"
+
+        # 별도 프로세스 Undo + 15초 이상 지연된 감시 이벤트에서도 동일 파일은 계속 억제되어야 함
+        ignore_file = crash_hist.parent / organizer.UNDO_IGNORE_FILENAME
+        raw_ignore = json.loads(ignore_file.read_text(encoding="utf-8"))
+        key = str(crash_src_b.resolve())
+        raw_ignore[key]["grace_until"] = 0.0  # 유예 시간 만료 시뮬레이션 (>15초 지연)
+        ignore_file.write_text(json.dumps(raw_ignore), encoding="utf-8")
+        assert organizer.is_undo_suppressed(crash_hist, crash_src_b), "지문 일치 시 지연 후에도 억제 유지"
+
+        # 같은 경로에 완전히 다른 새 파일이 저장되면 억제 해제되어 정상 정리 가능
+        crash_src_b.write_text("BRAND NEW DOWNLOAD CONTENT WITH DIFFERENT SIZE", encoding="utf-8")
+        assert not organizer.is_undo_suppressed(crash_hist, crash_src_b)
+
+
+def _find_korean_font() -> str | None:
+    candidates = [
+        "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/malgunbd.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            return path
+    return None
+
+
+def test_real_ocr_if_installed(base_cfg: dict) -> None:
+    """표준 버전(rapidocr 설치 환경)에서는 실제 한국어 영수증 이미지 OCR 및 분류까지 검증합니다."""
+    try:
+        import rapidocr  # noqa: F401
+    except ImportError:
+        print("[건너뜀] Lite 환경(rapidocr 미설치) - 실제 OCR 테스트 생략")
+        return
+
+    from PIL import ImageFont
+    import ledger
+    import ocr
+
+    font_path = _find_korean_font()
+    with tempfile.TemporaryDirectory() as tmp:
+        img_path = Path(tmp) / "receipt_ko_test.png"
+        img = Image.new("RGB", (600, 260), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+
+        if font_path:
+            font = ImageFont.truetype(font_path, 34)
+            draw.text((30, 30), "스타벅스 영수증", fill=(0, 0, 0), font=font)
+            draw.text((30, 100), "거래일자: 2026-12-25", fill=(0, 0, 0), font=font)
+            draw.text((30, 170), "결제금액: 15,000원", fill=(0, 0, 0), font=font)
+        else:
+            draw.text((20, 40), "RECEIPT 2026-12-25 TOTAL 15,000", fill=(0, 0, 0))
+
+        img.save(str(img_path))
+
+        text = ocr.ocr_image_file(img_path)
+        assert ocr.get_last_ocr_error() is None, f"OCR 오류 발생: {ocr.get_last_ocr_error()}"
+
+        if font_path:
+            assert "영수증" in text or "결제" in text, f"한글 OCR 인식 실패: {text!r}"
+            classifier = organizer.HybridClassifier(base_cfg, force_no_ai=True)
+            res = classifier.classify(img_path)
+            assert res.category == "일상/금융_영수증", f"영수증 분류 실패: {res}"
+            entry = ledger.parse_receipt_info(res.extracted_text, img_path)
+            assert entry.amount == 15000, f"금액 추출 실패: {entry}"
+            assert entry.tx_date == "2026-12-25", f"날짜 추출 실패: {entry}"
+            print(f"[실제 한글 OCR + 영수증 분류 통과] 인식: {text!r} -> {res.category} ({entry.amount}원)")
+        else:
+            assert "2026" in text or "15" in text or "TOTAL" in text.upper(), f"OCR 인식 실패: {text!r}"
+            print(f"[실제 OCR 통과(영문)] 인식 결과: {text!r}")
+
+
 def run_tests() -> None:
     # 0) 파일명 군더더기 정리 및 트레이 아이콘 생성 테스트
     assert (
@@ -67,6 +305,9 @@ def run_tests() -> None:
     assert _create_tray_icon(False).size == (64, 64)
 
     base_cfg = organizer.load_config(Path(__file__).parent / "config.yaml")
+
+    # P0/P1 안전성 회귀 테스트 실행
+    test_p0_safety_and_p1_regressions(base_cfg)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -110,8 +351,8 @@ def run_tests() -> None:
         cfg["watch_dir"] = str(watch_dir)
         cfg["target_root"] = str(target_root)
 
-        # 2) OCR 목(mock) + Ollama 목으로 하이브리드 분류 & 가계부 CSV 검증
-        def fake_ocr_image(p: Path, max_chars: int = 1500) -> str:
+        # 2) OCR 목 + Ollama 목으로 하이브리드 분류 & 가계부 CSV 검증
+        def fake_ocr_image(p: Path, max_chars: int = 1500, logger=None) -> str:
             if "receipt" in p.name:
                 return "스타벅스 영수증 2026.12.25 합계: 14,500원"
             return ""
@@ -140,7 +381,6 @@ def run_tests() -> None:
         ):
             organizer.run_once(cfg, classifier_ai, history_path, dry_run=False, log_path=log_path)
 
-        # 파일명 군더더기("- 복사본", "(1)") 제거 확인
         assert list((target_root / "업무/견적_계약").glob("*_final_v2.docx"))
         assert list((target_root / "업무/기획_보고").glob("*_deck_01.pptx"))
         assert list((target_root / "업무/공문_행정").glob("*_doc_99.hwpx"))
@@ -148,21 +388,16 @@ def run_tests() -> None:
         assert list((target_root / "일상/금융_영수증").glob("*_KakaoTalk_receipt.jpg"))
         assert list((target_root / "자료/이미지").glob("*_screenshot_01.png"))
         assert list((target_root / "일상/여행_예약").glob("*_제주도_가족여행_메모.txt"))
-        assert f_temp.exists(), "임시 다운로드 파일은 무시되어야 함"
-        assert log_path.exists(), "활동 로그 파일이 생성되어야 함"
+        assert f_temp.exists()
+        assert log_path.exists()
 
-        # 3) 가계부 CSV 기록 검증 (영수증 2건: 125000원, 14500원)
         csv_path = target_root / "가계부_영수증.csv"
-        assert csv_path.exists()
         with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
             rows = list(csv.reader(f))
-        assert len(rows) == 3  # 헤더 1 + 영수증 2건
-        amounts = {r[2] for r in rows[1:]}
-        dates = {r[1] for r in rows[1:]}
-        assert amounts == {"125000", "14500"}
-        assert dates == {"2026-12-20", "2026-12-25"}
+        assert len(rows) == 3
+        assert {r[2] for r in rows[1:]} == {"125000", "14500"}
+        assert {r[1] for r in rows[1:]} == {"2026-12-20", "2026-12-25"}
 
-        # 4) 되돌리기(Undo) 검증
         organizer.run_undo(history_path, undo_all=False, log_path=log_path)
         assert f_docx.exists()
         assert f_pptx.exists()
@@ -172,7 +407,10 @@ def run_tests() -> None:
         assert f_plain_img.exists()
         assert f_ambiguous.exists()
 
-    print("\n✅ 모든 검증 테스트 통과 (파일명 정돈, OCR 이미지 분류, 가계부 CSV, 트레이 아이콘, 되돌리기)")
+    # 실제 RapidOCR 한국어 영수증 통합 테스트
+    test_real_ocr_if_installed(base_cfg)
+
+    print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
 
 
 if __name__ == "__main__":

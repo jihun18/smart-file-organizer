@@ -8,6 +8,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from typing import Callable
+
 from ocr import IMAGE_EXTENSIONS, ocr_image_file, ocr_scanned_pdf
 
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".log", ".json"}
@@ -28,6 +30,7 @@ def extract_text(
     ocr_scanned_pdf_enabled: bool = False,
     ocr_images_enabled: bool = False,
     ocr_pdf_pages: int = 2,
+    logger: Callable[[str], None] | None = None,
 ) -> str:
     """파일 확장자에 맞는 추출기로 최대 max_chars 글자의 텍스트를 반환합니다."""
     ext = path.suffix.lower()
@@ -35,7 +38,9 @@ def extract_text(
         if ext == ".pdf":
             text = _extract_pdf(path, max_chars)
             if ocr_scanned_pdf_enabled and len(_clean_whitespace(text)) < 30:
-                ocr_txt = ocr_scanned_pdf(path, max_pages=ocr_pdf_pages, max_chars=max_chars)
+                ocr_txt = ocr_scanned_pdf(
+                    path, max_pages=ocr_pdf_pages, max_chars=max_chars, logger=logger
+                )
                 if ocr_txt:
                     text = ocr_txt
         elif ext == ".docx":
@@ -51,7 +56,7 @@ def extract_text(
         elif ext in TEXT_EXTENSIONS:
             text = _extract_plain_text(path, max_chars)
         elif ext in IMAGE_EXTENSIONS and ocr_images_enabled:
-            text = ocr_image_file(path, max_chars=max_chars)
+            text = ocr_image_file(path, max_chars=max_chars, logger=logger)
         else:
             return ""
     except Exception:

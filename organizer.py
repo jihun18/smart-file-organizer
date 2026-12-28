@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -20,13 +22,21 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from extractors import DOCUMENT_EXTENSIONS, extract_text
-from ledger import append_receipt_csv, parse_receipt_info
+from ledger import append_receipt_csv, parse_receipt_info, remove_receipt_csv_entry
 from ocr import IMAGE_EXTENSIONS
+
+import os
 
 HISTORY_FILENAME = "history.jsonl"
 LOG_FILENAME = "organizer.log"
+UNDO_IGNORE_FILENAME = ".undo_ignore.json"
+UNDO_SUPPRESS_TTL_SECONDS = 86400.0  # 24시간 (동일 파일 mtime_ns+size 기준 유지)
+
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 DATE_PREFIX_RE = re.compile(r"^\d{4}[-_]\d{2}[-_]\d{2}_")
+
+# 감시·일괄정리·되돌리기 작업을 직렬화해 이력 파일 및 파일 이동 충돌 방지
+OPERATION_LOCK = threading.RLock()
 
 # 파일명 끝의 군더더기 패턴 (- 복사본, - 복사본 (2), (1), - Copy 등)
 CLUTTER_PATTERNS = [
@@ -55,6 +65,20 @@ def resolve_path(raw: str) -> Path:
     return Path(raw).expanduser().resolve()
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(str(tmp_path), str(path))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def log_message(message: str, log_path: Path | None = None) -> None:
     try:
         print(message, flush=True)
@@ -67,6 +91,80 @@ def log_message(message: str, log_path: Path | None = None) -> None:
                 f.write(f"[{ts}] {message}\n")
         except OSError:
             pass
+
+
+def _undo_ignore_path(history_path: Path) -> Path:
+    return history_path.parent / UNDO_IGNORE_FILENAME
+
+
+def mark_undo_suppressed(
+    history_path: Path,
+    target_path: Path,
+    fingerprint_source: Path | None = None,
+    ttl: float = UNDO_SUPPRESS_TTL_SECONDS,
+) -> None:
+    """복구된 파일의 (mtime_ns, size) 지문을 기록해 별도 프로세스 감시기에서도 재정리를 차단합니다."""
+    ignore_file = _undo_ignore_path(history_path)
+    now = time.time()
+    data: dict[str, Any] = {}
+    if ignore_file.exists():
+        try:
+            raw = json.loads(ignore_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, dict) and float(v.get("expires_at", 0.0)) > now:
+                        data[k] = v
+        except Exception:
+            data = {}
+
+    fp_path = fingerprint_source if fingerprint_source is not None else target_path
+    mtime_ns: int | None = None
+    size: int | None = None
+    try:
+        st = fp_path.stat()
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+    except OSError:
+        pass
+
+    data[str(target_path.resolve())] = {
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "expires_at": now + ttl,
+        "grace_until": now + 10.0,
+    }
+    try:
+        _atomic_write_text(ignore_file, json.dumps(data, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def is_undo_suppressed(history_path: Path, path: Path) -> bool:
+    """별도 프로세스 Undo로 복구된 동일 파일(지문 일치)이면 감시 이벤트가 지연되어도 억제합니다."""
+    ignore_file = _undo_ignore_path(history_path)
+    if not ignore_file.exists():
+        return False
+    now = time.time()
+    try:
+        raw = json.loads(ignore_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        info = raw.get(str(path.resolve()))
+        if not isinstance(info, dict):
+            return False
+        if float(info.get("expires_at", 0.0)) <= now:
+            return False
+        # 이동 직후 짧은 유예 구간
+        if float(info.get("grace_until", 0.0)) > now:
+            return True
+        # 파일이 복구된 원본과 동일한 (mtime_ns, size)이면 15초 이상 지연되어도 계속 억제
+        if path.exists():
+            st = path.stat()
+            if info.get("mtime_ns") == st.st_mtime_ns and info.get("size") == st.st_size:
+                return True
+        return False
+    except Exception:
+        return False
 
 
 def strip_filename_clutter(stem: str) -> str:
@@ -105,28 +203,47 @@ def should_ignore(path: Path, cfg: dict[str, Any]) -> bool:
     return False
 
 
+def _is_file_readable(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
+
+
 def wait_until_settled(path: Path, settle_seconds: float) -> bool:
-    """다운로드 중인 파일의 크기가 멈출 때까지 안전하게 대기합니다."""
+    """다운로드 중인 파일 크기가 2회 연속 안정화되고 읽기 가능할 때만 True를 반환합니다."""
     if settle_seconds <= 0:
-        return path.exists()
+        return path.exists() and _is_file_readable(path)
     try:
         prev_size = path.stat().st_size
     except OSError:
         return False
 
-    deadline = time.time() + max(settle_seconds * 4, 10.0)
+    step = max(settle_seconds / 2.0, 0.25)
+    deadline = time.time() + max(settle_seconds * 5.0, 15.0)
+    stable_hits = 0
+
     while time.time() < deadline:
-        time.sleep(settle_seconds)
+        time.sleep(step)
         if not path.exists():
             return False
         try:
             curr_size = path.stat().st_size
         except OSError:
             return False
-        if curr_size == prev_size and curr_size >= 0:
-            return True
-        prev_size = curr_size
-    return path.exists()
+
+        if curr_size == prev_size and curr_size >= 0 and _is_file_readable(path):
+            stable_hits += 1
+            if stable_hits >= 2:
+                return True
+        else:
+            stable_hits = 0
+            prev_size = curr_size
+
+    # 제한 시간 동안 계속 크기가 변하면 아직 다운로드 중으로 간주하고 건너뜀
+    return False
 
 
 class HybridClassifier:
@@ -146,6 +263,9 @@ class HybridClassifier:
         self._ollama_checked = False
         self._ollama_available = False
 
+    def _log(self, msg: str) -> None:
+        log_message(msg, self.log_path)
+
     def check_ollama(self) -> bool:
         if not self.ai_enabled:
             return False
@@ -161,16 +281,14 @@ class HybridClassifier:
                 return False
             models = [m.get("name", "") for m in resp.json().get("models", [])]
             if not models:
-                log_message(
-                    "[안내] Ollama는 켜져 있지만 설치된 모델이 없습니다. (예: ollama pull qwen2.5:3b)",
-                    self.log_path,
+                self._log(
+                    "[안내] Ollama는 켜져 있지만 설치된 모델이 없습니다. (예: ollama pull qwen2.5:3b)"
                 )
                 self._ollama_available = False
                 return False
             if target_model not in models and f"{target_model}:latest" not in models:
-                log_message(
-                    f"[안내] 설정된 모델({target_model})이 없어 설치된 모델({models[0]})을 대신 사용합니다.",
-                    self.log_path,
+                self._log(
+                    f"[안내] 설정된 모델({target_model})이 없어 설치된 모델({models[0]})을 대신 사용합니다."
                 )
                 self.ollama_cfg["model"] = models[0]
             self._ollama_available = True
@@ -210,14 +328,12 @@ class HybridClassifier:
                 ocr_scanned_pdf_enabled=ocr_pdf,
                 ocr_images_enabled=ocr_images,
                 ocr_pdf_pages=ocr_pdf_pages,
+                logger=self._log,
             )
         text_lower = text.lower()
 
         # 3) 키워드 점수 계산 (파일명 가중치 2, 본문/OCR 가중치 1)
-        best_cat: str | None = None
-        best_score = 0
-        matched_words: list[str] = []
-
+        scored: list[tuple[int, str, list[str]]] = []
         for cat in self.categories:
             keywords = cat.get("keywords", [])
             if not keywords:
@@ -232,22 +348,29 @@ class HybridClassifier:
                 elif kw_l in text_lower:
                     score += 1
                     hits.append(f"본문:{kw}")
-            if score > best_score:
-                best_score = score
-                best_cat = cat["name"]
-                matched_words = hits
+            if score > 0:
+                scored.append((score, cat["name"], hits))
 
-        if best_cat and best_score >= 1:
-            return ClassificationResult(
-                category=best_cat,
-                suggested_stem=None,
-                method="rule_keyword",
-                reason=f"키워드 일치 ({', '.join(matched_words[:3])})",
-                extracted_text=text,
-            )
+        tie_reason = ""
+        if scored:
+            scored.sort(key=lambda x: x[0], reverse=True)
+            top_score = scored[0][0]
+            top_matches = [item for item in scored if item[0] == top_score]
+            if len(top_matches) == 1:
+                _, best_cat, matched_words = top_matches[0]
+                return ClassificationResult(
+                    category=best_cat,
+                    suggested_stem=None,
+                    method="rule_keyword",
+                    reason=f"키워드 일치 ({', '.join(matched_words[:3])})",
+                    extracted_text=text,
+                )
+            # 동점이면 임의로 첫 카테고리를 고르지 않고 AI 또는 확인필요로 넘김
+            tied_names = ", ".join(m[1] for m in top_matches[:3])
+            tie_reason = f"키워드 동점({tied_names}) - 확인필요"
 
         # 4) 일반 이미지(영수증/문서 키워드 없음)는 이미지 폴더로 이동
-        if is_image:
+        if is_image and not tie_reason:
             for cat in self.categories:
                 exts = {e.lower() for e in cat.get("extensions", [])}
                 if exts and ext in exts:
@@ -259,7 +382,7 @@ class HybridClassifier:
                         extracted_text=text,
                     )
 
-        # 5) 2차: 규칙에 안 걸린 문서만 로컬 Ollama AI로 분류
+        # 5) 2차: 규칙에 안 걸리거나 동점인 문서만 로컬 Ollama AI로 분류
         if is_doc and self.check_ollama():
             ai_res = self._classify_with_ollama(path, text)
             if ai_res is not None:
@@ -270,7 +393,7 @@ class HybridClassifier:
             category=self.unsorted_folder,
             suggested_stem=None,
             method="unsorted",
-            reason="규칙 미일치 (확인필요)",
+            reason=tie_reason or "규칙 미일치 (확인필요)",
             extracted_text=text,
         )
 
@@ -301,7 +424,7 @@ class HybridClassifier:
             + f"\n- {self.unsorted_folder}: 위 카테고리에 정확히 해당하지 않거나 애매한 경우\n\n"
             f"원래 파일명: {path.name}\n"
             f"본문 일부:\n{snippet}\n\n"
-            "반드시 아래 JSON 형식으로만 응답해라:\n"
+            "반드시 아래 JSON 객체 형식으로만 응답해라:\n"
             '{"category": "카테고리명", "confidence": 0.0, "suggested_name": "확장자 제외한 깔끔한 한국어 파일명(20자 이내, 공백은 _)", "reason": "본문 근거 한 줄 요약"}'
         )
 
@@ -319,14 +442,21 @@ class HybridClassifier:
             )
             resp.raise_for_status()
             payload = resp.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Ollama 응답이 JSON 객체가 아닙니다.")
             data = json.loads(payload.get("response", "{}"))
+            if not isinstance(data, dict):
+                raise ValueError("AI 분류 결과가 JSON 객체(dict)가 아닙니다.")
         except Exception as exc:
-            log_message(f"[경고] Ollama 호출 실패 ({exc}) -> 확인필요로 이동", self.log_path)
+            self._log(f"[경고] Ollama 호출/파싱 실패 ({exc}) -> 확인필요로 이동")
             return None
 
         category = str(data.get("category", "")).strip()
+        raw_conf = data.get("confidence", None)
         try:
-            confidence = float(data.get("confidence", 0.8))
+            confidence = float(raw_conf) if raw_conf is not None else 0.0
+            if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+                confidence = 0.0
         except (TypeError, ValueError):
             confidence = 0.0
 
@@ -356,6 +486,7 @@ def build_destination(
     result: ClassificationResult,
     rename_with_date: bool,
     clean_clutter: bool = True,
+    reserved_paths: set[Path] | None = None,
 ) -> Path:
     dest_dir = target_root / Path(result.category)
     stem = result.suggested_stem if result.suggested_stem else src.stem
@@ -365,17 +496,103 @@ def build_destination(
         mtime = datetime.fromtimestamp(src.stat().st_mtime).strftime("%Y-%m-%d")
         stem = f"{mtime}_{stem}"
 
+    reserved = reserved_paths if reserved_paths is not None else set()
     candidate = dest_dir / f"{stem}{src.suffix.lower()}"
     counter = 2
-    while candidate.exists():
+    while candidate.exists() or candidate.resolve() in reserved:
         candidate = dest_dir / f"{stem}_{counter}{src.suffix.lower()}"
         counter += 1
+
+    reserved.add(candidate.resolve())
     return candidate
 
 
 def append_history(history_path: Path, entry: dict[str, Any]) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
     with history_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _write_history_entries(history_path: Path, entries: list[dict[str, Any]]) -> None:
+    content = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+    _atomic_write_text(history_path, content)
+
+
+def _read_history_entries(history_path: Path) -> list[dict[str, Any]]:
+    if not history_path.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for ln in history_path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                entries.append(obj)
+        except json.JSONDecodeError:
+            # 강제 종료로 마지막 줄이 잘린 경우 무시하고 정상 줄만 유지
+            continue
+    return entries
+
+
+def _update_history_status(history_path: Path, op_id: str, new_status: str | None) -> None:
+    """op_id에 해당하는 이력 상태를 갱신하거나(new_status='committed'), None이면 제거합니다."""
+    if not history_path.exists():
+        return
+    try:
+        entries = _read_history_entries(history_path)
+        changed = False
+        new_entries: list[dict[str, Any]] = []
+        for rec in entries:
+            if rec.get("op_id") == op_id:
+                changed = True
+                if new_status is not None:
+                    rec["status"] = new_status
+                    new_entries.append(rec)
+            else:
+                new_entries.append(rec)
+        if changed:
+            _write_history_entries(history_path, new_entries)
+    except Exception:
+        pass
+
+
+def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
+    """강제 종료로 남은 'pending' 이력을 실제 디스크 상태와 대조해 정리합니다."""
+    with OPERATION_LOCK:
+        if not history_path.exists():
+            return 0
+        entries = _read_history_entries(history_path)
+        if not entries:
+            return 0
+
+        reconciled: list[dict[str, Any]] = []
+        fixed = 0
+        for rec in entries:
+            if rec.get("status") == "pending":
+                src = Path(rec.get("src", ""))
+                dst = Path(rec.get("dst", ""))
+                if dst.exists():
+                    # 이동 직후 커밋 전에 종료된 경우 -> 정상 커밋으로 승격해 Undo 가능 유지
+                    rec["status"] = "committed"
+                    reconciled.append(rec)
+                    fixed += 1
+                    log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
+                elif src.exists():
+                    # 이동 전에 종료된 경우 -> 미이동 잔여 기록 제거
+                    fixed += 1
+                    log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
+                else:
+                    # 양쪽 모두 없으면 잔여 pending 기록 제거
+                    fixed += 1
+            else:
+                reconciled.append(rec)
+
+        if fixed > 0:
+            _write_history_entries(history_path, reconciled)
+        return fixed
 
 
 def process_file(
@@ -387,6 +604,7 @@ def process_file(
     dry_run: bool = False,
     wait_settle: bool = False,
     log_path: Path | None = None,
+    reserved_paths: set[Path] | None = None,
 ) -> dict[str, Any] | None:
     if should_ignore(src, cfg):
         return None
@@ -402,42 +620,82 @@ def process_file(
         if not wait_until_settled(src, float(cfg.get("settle_seconds", 2.5))):
             return None
 
-    if not src.exists():
-        return None
+    with OPERATION_LOCK:
+        if not src.exists():
+            return None
 
-    result = classifier.classify(src)
-    dst = build_destination(
-        src=src,
-        target_root=target_root,
-        result=result,
-        rename_with_date=bool(cfg.get("rename_with_date", True)),
-        clean_clutter=bool(cfg.get("clean_filename_clutter", True)),
-    )
+        if wait_settle and is_undo_suppressed(history_path, src):
+            return None
 
-    rel_dst = dst.relative_to(target_root)
-    tag = "[미리보기]" if dry_run else "[이동완료]"
-    log_message(f"{tag} {src.name}  -->  {rel_dst}  ({result.method}: {result.reason})", log_path)
+        result = classifier.classify(src)
+        dst = build_destination(
+            src=src,
+            target_root=target_root,
+            result=result,
+            rename_with_date=bool(cfg.get("rename_with_date", True)),
+            clean_clutter=bool(cfg.get("clean_filename_clutter", True)),
+            reserved_paths=reserved_paths,
+        )
 
-    record = {
-        "batch_id": batch_id,
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
-        "src": str(src.resolve()),
-        "dst": str(dst.resolve()),
-        "method": result.method,
-        "reason": result.reason,
-    }
-
-    if not dry_run:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-        append_history(history_path, record)
-
-        # 영수증·명세서 가계부 CSV 자동 기록
+        rel_dst = dst.relative_to(target_root)
         ledger_cfg = cfg.get("receipt_ledger", {})
         ledger_cats = set(ledger_cfg.get("categories", ["일상/금융_영수증"]))
-        if ledger_cfg.get("enabled", False) and result.category in ledger_cats:
-            csv_name = ledger_cfg.get("csv_filename", "가계부_영수증.csv")
-            csv_path = target_root / csv_name
+        will_record_ledger = bool(ledger_cfg.get("enabled", False)) and result.category in ledger_cats
+        csv_name = ledger_cfg.get("csv_filename", "가계부_영수증.csv")
+        csv_path = target_root / csv_name
+
+        op_id = uuid.uuid4().hex[:12]
+        record: dict[str, Any] = {
+            "op_id": op_id,
+            "status": "pending",
+            "batch_id": batch_id,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "src": str(src.resolve()),
+            "dst": str(dst.resolve()),
+            "method": result.method,
+            "reason": result.reason,
+        }
+        if will_record_ledger:
+            record["ledger_csv"] = str(csv_path.resolve())
+
+        if dry_run:
+            log_message(
+                f"[미리보기] {src.name}  -->  {rel_dst}  ({result.method}: {result.reason})",
+                log_path,
+            )
+            return record
+
+        # 1) 안전성: 이동 전에 pending 이력을 먼저 기록+fsync (실패 시 파일 이동 중단)
+        try:
+            append_history(history_path, record)
+        except OSError as exc:
+            log_message(
+                f"[이동중단] 이력 파일({history_path.name}) 기록 실패로 파일을 이동하지 않았습니다: {exc}",
+                log_path,
+            )
+            return None
+
+        # 2) 실제 이동 수행 (실패 시 pending 이력 제거)
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        except OSError as exc:
+            _update_history_status(history_path, op_id, None)
+            log_message(f"[이동실패] {src.name} 이동 중 오류 발생: {exc}", log_path)
+            return None
+
+        # 3) 이동 완료 후 이력을 committed로 확정
+        _update_history_status(history_path, op_id, "committed")
+        record["status"] = "committed"
+
+        # 4) 이동 및 이력 확정 후에만 이동완료 로그 출력
+        log_message(
+            f"[이동완료] {src.name}  -->  {rel_dst}  ({result.method}: {result.reason})",
+            log_path,
+        )
+
+        # 5) 영수증·명세서 가계부 CSV 자동 기록
+        if will_record_ledger:
             entry = parse_receipt_info(result.extracted_text, dst)
             if append_receipt_csv(csv_path, entry, result.category, dst):
                 amt_msg = f"{entry.amount:,}원" if entry.amount is not None else "금액 미감지"
@@ -446,7 +704,7 @@ def process_file(
                     log_path,
                 )
 
-    return record
+        return record
 
 
 def run_once(
@@ -461,7 +719,11 @@ def run_once(
         log_message(f"감시 폴더를 찾을 수 없습니다: {watch_dir}", log_path)
         return 1
 
+    if not dry_run:
+        reconcile_history(history_path, log_path=log_path)
+
     batch_id = uuid.uuid4().hex[:8]
+    reserved_paths: set[Path] = set()
     files = sorted(p for p in watch_dir.iterdir() if p.is_file())
     count = 0
     for file_path in files:
@@ -474,6 +736,7 @@ def run_once(
             dry_run=dry_run,
             wait_settle=False,
             log_path=log_path,
+            reserved_paths=reserved_paths,
         )
         if rec:
             count += 1
@@ -508,6 +771,8 @@ class DownloadEventHandler(FileSystemEventHandler):
             self._handle(Path(event.dest_path))
 
     def _handle(self, path: Path) -> None:
+        if is_undo_suppressed(self.history_path, path):
+            return
         batch_id = f"watch-{datetime.now().strftime('%H%M%S')}"
         process_file(
             src=path,
@@ -530,6 +795,7 @@ def run_watch(
 ) -> int:
     watch_dir = resolve_path(cfg["watch_dir"])
     watch_dir.mkdir(parents=True, exist_ok=True)
+    reconcile_history(history_path, log_path=log_path)
 
     ai_status = (
         f"연결됨 ({cfg['ollama'].get('model', 'qwen2.5:3b')})"
@@ -562,43 +828,72 @@ def run_watch(
     return 0
 
 
+def _build_safe_restore_path(src: Path) -> tuple[Path, bool]:
+    """복구 대상 경로에 이미 새 파일이 있으면 덮어쓰지 않고 '_복구' 이름으로 보존합니다."""
+    if not src.exists():
+        return src, False
+    stem = src.stem
+    suffix = src.suffix
+    candidate = src.parent / f"{stem}_복구{suffix}"
+    counter = 2
+    while candidate.exists():
+        candidate = src.parent / f"{stem}_복구_{counter}{suffix}"
+        counter += 1
+    return candidate, True
+
+
 def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None = None) -> int:
-    if not history_path.exists():
-        log_message("되돌릴 이동 기록이 없습니다.", log_path)
-        return 0
+    with OPERATION_LOCK:
+        if not history_path.exists():
+            log_message("되돌릴 이동 기록이 없습니다.", log_path)
+            return 0
 
-    lines = [ln for ln in history_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not lines:
-        log_message("되돌릴 이동 기록이 없습니다.", log_path)
-        return 0
+        # 강제 종료로 남은 pending 이력을 먼저 실제 디스크 상태와 정합성 맞춤
+        reconcile_history(history_path, log_path=log_path)
+        entries = _read_history_entries(history_path)
+        if not entries:
+            log_message("되돌릴 이동 기록이 없습니다.", log_path)
+            return 0
 
-    entries = [json.loads(ln) for ln in lines]
-    if undo_all:
-        to_undo = list(reversed(entries))
-        remaining: list[dict[str, Any]] = []
-    else:
-        last_batch = entries[-1]["batch_id"]
-        to_undo = [e for e in reversed(entries) if e["batch_id"] == last_batch]
-        remaining = [e for e in entries if e["batch_id"] != last_batch]
-
-    restored = 0
-    for entry in to_undo:
-        src = Path(entry["src"])
-        dst = Path(entry["dst"])
-        if dst.exists():
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-            log_message(f"[복구완료] {dst.name}  -->  {src}", log_path)
-            restored += 1
+        if undo_all:
+            to_undo = list(reversed(entries))
+            remaining: list[dict[str, Any]] = []
         else:
-            log_message(f"[건너뜀] 파일이 이미 이동되었거나 삭제됨: {dst}", log_path)
+            last_batch = entries[-1]["batch_id"]
+            to_undo = [e for e in reversed(entries) if e["batch_id"] == last_batch]
+            remaining = [e for e in entries if e["batch_id"] != last_batch]
 
-    with history_path.open("w", encoding="utf-8") as f:
-        for entry in remaining:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        restored = 0
+        for entry in to_undo:
+            src = Path(entry["src"])
+            dst = Path(entry["dst"])
+            if dst.exists():
+                src.parent.mkdir(parents=True, exist_ok=True)
+                restore_target, had_conflict = _build_safe_restore_path(src)
+                # 이동 전후로 파일 지문(mtime_ns, size)을 억제 목록에 기록해 지연 이벤트도 차단
+                mark_undo_suppressed(history_path, restore_target, fingerprint_source=dst)
+                shutil.move(str(dst), str(restore_target))
+                mark_undo_suppressed(history_path, restore_target, fingerprint_source=restore_target)
+                if had_conflict:
+                    log_message(
+                        f"[복구충돌-보존] 기존 파일({src.name})을 보호하기 위해 {restore_target.name} 으로 복구했습니다.",
+                        log_path,
+                    )
+                else:
+                    log_message(f"[복구완료] {dst.name}  -->  {restore_target}", log_path)
+                restored += 1
 
-    log_message(f"\n총 {restored}개 파일을 원래 위치로 되돌렸습니다.", log_path)
-    return 0
+                ledger_csv_raw = entry.get("ledger_csv")
+                if ledger_csv_raw:
+                    if remove_receipt_csv_entry(Path(ledger_csv_raw), dst):
+                        log_message(f"[가계부정리] 되돌린 영수증 기록 제거: {dst.name}", log_path)
+            else:
+                log_message(f"[건너뜀] 파일이 이미 이동되었거나 삭제됨: {dst}", log_path)
+
+        _write_history_entries(history_path, remaining)
+
+        log_message(f"\n총 {restored}개 파일을 원래 위치로 되돌렸습니다.", log_path)
+        return 0
 
 
 def main() -> int:

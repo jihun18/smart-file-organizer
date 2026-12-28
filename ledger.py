@@ -85,27 +85,69 @@ def append_receipt_csv(
     category: str,
     saved_path: Path,
 ) -> bool:
-    """영수증 정보를 엑셀에서 한글 깨짐 없이 열리는 UTF-8 BOM CSV에 추가합니다."""
+    """영수증 정보를 엑셀에서 한글 깨짐 없이 열리는 UTF-8 BOM CSV에 기록(동일 경로는 최신 값으로 갱신)합니다."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    file_exists = csv_path.exists() and csv_path.stat().st_size > 0
-
-    # 동일 경로 중복 기록 방지
     saved_str = str(saved_path.resolve())
-    if file_exists:
-        try:
-            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-                for row in csv.reader(f):
-                    if len(row) >= 6 and row[5] == saved_str:
-                        return False
-        except OSError:
-            pass
-
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     amount_str = str(entry.amount) if entry.amount is not None else ""
+    new_row = [now_str, entry.tx_date, amount_str, entry.label, category, saved_str]
 
-    with csv_path.open("a", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        if not file_exists:
+    existing_rows: list[list[str]] = []
+    if csv_path.exists() and csv_path.stat().st_size > 0:
+        try:
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                existing_rows = list(csv.reader(f))
+        except OSError:
+            existing_rows = []
+
+    if not existing_rows:
+        with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
             writer.writerow(CSV_HEADERS)
-        writer.writerow([now_str, entry.tx_date, amount_str, entry.label, category, saved_str])
+            writer.writerow(new_row)
+        return True
+
+    header = existing_rows[0]
+    body = existing_rows[1:]
+    updated = False
+    for idx, row in enumerate(body):
+        if len(row) >= 6 and row[5] == saved_str:
+            body[idx] = new_row
+            updated = True
+            break
+    if not updated:
+        body.append(new_row)
+
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header if header else CSV_HEADERS)
+        writer.writerows(body)
+    return True
+
+
+def remove_receipt_csv_entry(csv_path: Path, saved_path: Path) -> bool:
+    """되돌리기(Undo) 시 해당 파일의 가계부 CSV 기록도 함께 제거합니다."""
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return False
+
+    saved_str = str(saved_path.resolve())
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    except OSError:
+        return False
+
+    if len(rows) <= 1:
+        return False
+
+    header = rows[0]
+    body = rows[1:]
+    filtered = [row for row in body if not (len(row) >= 6 and row[5] == saved_str)]
+    if len(filtered) == len(body):
+        return False
+
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(filtered)
     return True

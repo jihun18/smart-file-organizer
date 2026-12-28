@@ -3,5 +3,6 @@ __pycache__/
 *.pyc
 history.jsonl
 organizer.log
+.undo_ignore.json
 .DS_Store
 Thumbs.db
