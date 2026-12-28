@@ -1275,7 +1275,89 @@ def run_tests() -> None:
     assert sweep_res["eval_selected"]["deferred"] == 1
     sweep_md = benchmark_classification.format_sweep_report(sweep_res)
     assert "최종 평가 표본 검증" in sweep_md and "정추천" in sweep_md and "오추천" in sweep_md
-    print("[줄 경계(TXT/DOCX/HWPX) + 다중 예문 max-pool + --sweep 튜닝/평가 분리 테스트 통과]")
+
+    # 회귀 테스트: 원점수 0.44996 vs min_score=0.45 경계에서 실제 추천기와 --sweep이 동일하게 보류 판정
+    import math as _math
+
+    other_val = _math.sqrt((1.0 - 0.44996**2) / (len(doc_cats) - 1))
+    boundary_vec = [other_val] * len(doc_cats)
+    boundary_vec[fin_idx] = 0.44996
+
+    def _fake_boundary_embed(self_sess, method, url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        if url.endswith("/api/tags"):
+            resp.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
+        else:
+            inp = kwargs["json"]["input"]
+            if len(inp) > 1:
+                resp.json.return_value = {"embeddings": [_proto_vec_for_text(t) for t in inp]}
+            else:
+                resp.json.return_value = {"embeddings": [boundary_vec]}
+        return resp
+
+    boundary_cfg = json.loads(json.dumps(base_cfg))
+    boundary_cfg["embedding"]["min_score"] = 0.45
+    boundary_cfg["embedding"]["min_margin"] = 0.05
+    with patch("organizer.requests.Session.request", autospec=True, side_effect=_fake_boundary_embed):
+        b_eval = benchmark_classification.evaluate_mode(boundary_cfg, "embedding", cases=rec_only_case)
+        b_sweep = benchmark_classification.sweep_embedding_thresholds(
+            boundary_cfg,
+            tune_cases=rec_only_case,
+            min_scores=(0.45,),
+            min_margins=(0.05,),
+        )
+    assert b_eval["recommended_count"] == 0, "실제 추천기는 0.44996 < 0.45를 보류해야 함"
+    assert b_sweep["selected"]["recommended"] == 0, "--sweep도 반올림 없이 0.44996 < 0.45를 보류해야 함"
+    assert b_sweep["selected"]["deferred"] == 1
+
+    # 회귀 테스트: 임베딩 호출 실패 건수 집계 + 별도 Holdout 평가 불가 시 KeyError 없이 오류 보고
+    tag_calls = {"n": 0}
+
+    def _fake_fail_and_holdout_err(self_sess, method, url, **kwargs):
+        resp = MagicMock()
+        if url.endswith("/api/tags"):
+            tag_calls["n"] += 1
+            if tag_calls["n"] == 1:
+                resp.status_code = 200
+                resp.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
+            else:
+                resp.status_code = 503
+                resp.json.return_value = {}
+            return resp
+        inp = kwargs["json"]["input"]
+        if len(inp) > 1:
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {"embeddings": [_proto_vec_for_text(t) for t in inp]}
+            return resp
+        if "memo_1" in inp[0]:
+            raise organizer.requests.Timeout("Simulated embed timeout")
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"embeddings": [_doc_vec_for_text(inp[0])]}
+        return resp
+
+    with patch("organizer.requests.Session.request", autospec=True, side_effect=_fake_fail_and_holdout_err):
+        fail_sweep = benchmark_classification.sweep_embedding_thresholds(
+            base_cfg,
+            tune_cases=tune_cases,
+            eval_cases=eval_cases,
+            min_scores=(0.50,),
+            min_margins=(0.05,),
+        )
+    assert fail_sweep["available"] is True
+    assert fail_sweep["tune_candidates"] == 2, "실패한 문서도 후보 수에 포함되어야 함"
+    assert fail_sweep["tune_failed"] == 1, "임베딩 실패 건수가 별도 집계되어야 함"
+    assert fail_sweep["selected"]["failed"] == 1
+    assert fail_sweep["selected"]["deferred"] == 1
+    assert fail_sweep["eval_available"] is False
+    assert fail_sweep["eval_error"]
+    fail_md = benchmark_classification.format_sweep_report(fail_sweep)
+    assert "호출 실패" in fail_md and "별도 평가 표본을 실행하지 못했습니다" in fail_md
+
+    print("[줄 경계(TXT/DOCX/HWPX) + 다중 예문 max-pool + --sweep 경계/실패/Holdout 테스트 통과]")
 
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
 

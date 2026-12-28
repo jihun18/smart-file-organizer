@@ -773,8 +773,8 @@ class HybridClassifier:
                 extracted_text=text,
                 recommended_category=None,
                 embedding_top_category=best_cat,
-                embedding_score=round(best_score, 4),
-                embedding_margin=round(margin, 4),
+                embedding_score=float(best_score),
+                embedding_margin=float(margin),
             )
 
         if recommend_only:
@@ -789,8 +789,8 @@ class HybridClassifier:
                 extracted_text=text,
                 recommended_category=best_cat,
                 embedding_top_category=best_cat,
-                embedding_score=round(best_score, 4),
-                embedding_margin=round(margin, 4),
+                embedding_score=float(best_score),
+                embedding_margin=float(margin),
             )
 
         return ClassificationResult(
@@ -801,8 +801,8 @@ class HybridClassifier:
             extracted_text=text,
             recommended_category=best_cat,
             embedding_top_category=best_cat,
-            embedding_score=round(best_score, 4),
-            embedding_margin=round(margin, 4),
+            embedding_score=float(best_score),
+            embedding_margin=float(margin),
         )
 
     def _classify_with_ollama(self, path: Path, text: str) -> ClassificationResult | None:

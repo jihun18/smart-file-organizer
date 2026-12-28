@@ -619,25 +619,30 @@ def _simulate_threshold_on_records(
     min_score: float,
     min_margin: float,
 ) -> dict[str, Any]:
-    """캐시된 임베딩 후보 점수에서 (min_score, min_margin) 기준의 정추천·오추천·보류를 계산합니다."""
+    """캐시된 임베딩 후보 원점수에서 (min_score, min_margin) 기준의 정추천·오추천·보류·실패를 계산합니다."""
     emb_candidates = [
         rec
         for rec in records
-        if rec.get("method") in {"embedding_recommend", "embedding_deferred"}
-        and rec.get("embedding_top_category") is not None
-        and rec.get("embedding_score") is not None
-        and rec.get("embedding_margin") is not None
+        if rec.get("method") in {"embedding_recommend", "embedding_deferred", "unsorted"}
     ]
     rec_total = 0
     rec_correct = 0
     rec_wrong = 0
     deferred = 0
+    failed = 0
     for rec in emb_candidates:
-        score = float(rec["embedding_score"])
-        margin = float(rec["embedding_margin"])
+        top_cat = rec.get("embedding_top_category")
+        raw_score = rec.get("embedding_score")
+        raw_margin = rec.get("embedding_margin")
+        if top_cat is None or raw_score is None or raw_margin is None:
+            failed += 1
+            deferred += 1
+            continue
+        score = float(raw_score)
+        margin = float(raw_margin)
         if score >= min_score and margin >= min_margin:
             rec_total += 1
-            if rec["embedding_top_category"] == rec["expected"]:
+            if top_cat == rec["expected"]:
                 rec_correct += 1
             else:
                 rec_wrong += 1
@@ -652,6 +657,7 @@ def _simulate_threshold_on_records(
         "correct": rec_correct,
         "misrouted": rec_wrong,
         "deferred": deferred,
+        "failed": failed,
         "precision_pct": precision_pct,
     }
 
@@ -682,25 +688,36 @@ def sweep_embedding_thresholds(
         key=lambda row: (row["misrouted"], -row["correct"], -row["min_score"], -row["min_margin"]),
     )
 
-    holdout_summary: dict[str, Any] | None = None
+    eval_available: bool | None = None
+    eval_error: str | None = None
+    eval_total: int | None = None
     holdout_selected: dict[str, Any] | None = None
     if eval_cases is not None:
+        eval_total = len(eval_cases)
         holdout_summary = evaluate_mode(cfg, "embedding", cases=eval_cases)
         if holdout_summary.get("available"):
+            eval_available = True
+            eval_total = holdout_summary["total"]
             holdout_selected = _simulate_threshold_on_records(
                 holdout_summary["records"],
                 best_tune["min_score"],
                 best_tune["min_margin"],
             )
+        else:
+            eval_available = False
+            eval_error = str(holdout_summary.get("error", "별도 평가 표본 실행 실패"))
 
     return {
         "available": True,
         "model": tune_eval.get("model"),
         "tune_total": tune_eval["total"],
         "tune_candidates": best_tune["candidates"],
+        "tune_failed": best_tune["failed"],
         "tune_grid": tune_grid,
         "selected": best_tune,
-        "eval_total": holdout_summary["total"] if holdout_summary else None,
+        "eval_available": eval_available,
+        "eval_error": eval_error,
+        "eval_total": eval_total,
         "eval_selected": holdout_selected,
         "first_embed_ms": tune_eval.get("first_embed_ms"),
         "subsequent_embed_avg_ms": tune_eval.get("subsequent_embed_avg_ms"),
@@ -712,27 +729,29 @@ def format_sweep_report(sweep: dict[str, Any]) -> str:
         return f"[실패] 임베딩 임곗값 탐색 불가: {sweep.get('error', '')}"
 
     lines: list[str] = []
+    fail_note = f", 호출 실패 {sweep.get('tune_failed', 0)}건" if sweep.get("tune_failed") else ""
     lines.append(
-        f"### 임베딩 추천 임곗값 탐색 ({sweep.get('model')}) — 튜닝 표본 {sweep['tune_total']}건 (규칙 보류 후보 {sweep['tune_candidates']}건)"
+        f"### 임베딩 추천 임곗값 탐색 ({sweep.get('model')}) — "
+        f"튜닝 표본 {sweep['tune_total']}건 (규칙 보류 후보 {sweep['tune_candidates']}건{fail_note})"
     )
     lines.append("")
-    lines.append("| min_score | min_margin | 추천 채택 | 정추천 | 오추천 | 보류 | 추천 정밀도 |")
-    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| min_score | min_margin | 추천 채택 | 정추천 | 오추천 | 보류 (실패 포함) | 호출 실패 | 추천 정밀도 |")
+    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for row in sweep["tune_grid"]:
         prec = _fmt_ratio(row["precision_pct"], row["correct"], row["recommended"])
         lines.append(
             f"| {row['min_score']:.2f} | {row['min_margin']:.2f} "
             f"| {row['recommended']}건 | {row['correct']}건 | {row['misrouted']}건 "
-            f"| {row['deferred']}건 | {prec} |"
+            f"| {row['deferred']}건 | {row['failed']}건 | {prec} |"
         )
     lines.append("")
     sel = sweep["selected"]
     lines.append(
         f"- **튜닝 표본 최적 후보:** `min_score={sel['min_score']:.2f}`, `min_margin={sel['min_margin']:.2f}` "
-        f"(정추천 {sel['correct']}건, 오추천 {sel['misrouted']}건, 보류 {sel['deferred']}건)"
+        f"(정추천 {sel['correct']}건, 오추천 {sel['misrouted']}건, 보류 {sel['deferred']}건, 호출 실패 {sel['failed']}건)"
     )
 
-    if sweep.get("eval_selected") is not None:
+    if sweep.get("eval_available") is True and sweep.get("eval_selected") is not None:
         ev = sweep["eval_selected"]
         ev_prec = _fmt_ratio(ev["precision_pct"], ev["correct"], ev["recommended"])
         lines.append("")
@@ -741,8 +760,15 @@ def format_sweep_report(sweep: dict[str, Any]) -> str:
         )
         lines.append(
             f"- 적용 기준 `min_score={ev['min_score']:.2f}`, `min_margin={ev['min_margin']:.2f}`: "
-            f"추천 채택 **{ev['recommended']}건** (정추천 **{ev['correct']}건**, 오추천 **{ev['misrouted']}건**, 보류 **{ev['deferred']}건**, 정밀도 {ev_prec})"
+            f"추천 채택 **{ev['recommended']}건** (정추천 **{ev['correct']}건**, 오추천 **{ev['misrouted']}건**, "
+            f"보류 **{ev['deferred']}건**, 호출 실패 **{ev['failed']}건**, 정밀도 {ev_prec})"
         )
+    elif sweep.get("eval_available") is False:
+        lines.append("")
+        lines.append(
+            f"#### 최종 평가 표본 검증 실패 (별도 Holdout {sweep.get('eval_total')}건)"
+        )
+        lines.append(f"- [오류] 별도 평가 표본을 실행하지 못했습니다: {sweep.get('eval_error')}")
     else:
         lines.append(
             "> [주의] `--eval-dataset`이 지정되지 않아 단일 표본에서만 탐색했습니다. "
