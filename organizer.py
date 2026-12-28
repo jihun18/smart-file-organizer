@@ -552,6 +552,14 @@ class HybridClassifier:
                     continue
                 if bool(combo.get("require_amount", False)) and not has_krw_amount:
                     continue
+                excl_any = [str(t).lower() for t in combo.get("exclude_if_any", []) if str(t).strip()]
+                if any(t in full_space for t in excl_any):
+                    continue
+                excl_hdr = [
+                    str(t).lower() for t in combo.get("exclude_if_header_has", []) if str(t).strip()
+                ]
+                if any(t in header_space for t in excl_hdr):
+                    continue
                 matched_groups: list[str] = []
                 all_matched = True
                 for grp in groups:
