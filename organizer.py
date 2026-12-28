@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -674,57 +675,98 @@ def _iter_conflict_candidates(desired: Path, conflict_suffix: str) -> Iterator[t
             counter += 1
 
 
+def _sha256_file(path: Path) -> str | None:
+    """파일의 SHA-256 해시를 계산합니다 (크래시 복구 시 동일 작업 파일 검증용)."""
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _stage_copy_to_temp(src_file: Path, dest_dir: Path) -> Path:
+    """볼륨 간(EXDEV) 복사 시 최종 이름이 아닌 숨김 임시 파일에 먼저 끝까지 복사·fsync합니다."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tmp_stage = dest_dir / f".sfo_copy_{uuid.uuid4().hex[:10]}.tmp"
+    src_size = src_file.stat().st_size
+    try:
+        with src_file.open("rb") as src_f, tmp_stage.open("wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        if tmp_stage.stat().st_size != src_size:
+            raise OSError("임시 복사본 크기가 원본과 일치하지 않습니다.")
+        try:
+            shutil.copystat(str(src_file), str(tmp_stage))
+        except OSError:
+            pass
+        return tmp_stage
+    except Exception:
+        try:
+            if tmp_stage.exists():
+                tmp_stage.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _safe_move_no_overwrite(
     src_file: Path,
     desired_dst: Path,
     conflict_suffix: str = "",
     before_claim: Callable[[Path], None] | None = None,
 ) -> tuple[Path, bool]:
-    """OS 수준 원자적 생성(os.link / O_CREAT|O_EXCL)으로 기존 파일을 절대 덮어쓰지 않고 이동합니다."""
+    """OS 수준 원자적 생성(os.link / 임시 스테이징 후 공개)으로 기존 파일을 덮어쓰거나 미완성 파일을 노출하지 않습니다."""
     desired_dst.parent.mkdir(parents=True, exist_ok=True)
-    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    staged_tmp: Path | None = None
 
-    for candidate, had_conflict in _iter_conflict_candidates(desired_dst, conflict_suffix):
-        if before_claim is not None:
-            before_claim(candidate)
+    try:
+        for candidate, had_conflict in _iter_conflict_candidates(desired_dst, conflict_suffix):
+            if before_claim is not None:
+                before_claim(candidate)
 
-        # 1) 동일 볼륨: os.link는 커널 수준에서 원자적이며 대상 존재 시 항상 FileExistsError 발생 (덮어쓰기 불가)
-        try:
-            os.link(str(src_file), str(candidate))
-            src_file.unlink()
-            return candidate, had_conflict
-        except FileExistsError:
-            continue
-        except OSError:
-            # 2) 서로 다른 드라이브/파일시스템: O_CREAT|O_EXCL로 대상 경로를 원자적으로 선점 후 복사
-            try:
-                fd = os.open(str(candidate), open_flags, 0o644)
-            except FileExistsError:
-                continue
-
-            try:
-                with os.fdopen(fd, "wb") as dst_f, src_file.open("rb") as src_f:
-                    shutil.copyfileobj(src_f, dst_f)
-                    dst_f.flush()
-                    os.fsync(dst_f.fileno())
+            # 1) 동일 볼륨(또는 이미 스테이징된 임시 파일이 없는 경우): os.link로 원자적 이동
+            if staged_tmp is None:
                 try:
-                    shutil.copystat(str(src_file), str(candidate))
+                    os.link(str(src_file), str(candidate))
+                    src_file.unlink()
+                    return candidate, had_conflict
+                except FileExistsError:
+                    continue
+                except OSError:
+                    # 2) 다른 볼륨(EXDEV 등): 대상 폴더의 임시 파일에 완전히 복사+fsync 후 원자적 공개
+                    staged_tmp = _stage_copy_to_temp(src_file, candidate.parent)
+
+            # 스테이징 완료된 임시 파일을 최종 후보 이름으로 원자적 공개 (덮어쓰기 불가)
+            try:
+                os.link(str(staged_tmp), str(candidate))
+                try:
+                    staged_tmp.unlink()
                 except OSError:
                     pass
+                staged_tmp = None
                 src_file.unlink()
                 return candidate, had_conflict
-            except Exception:
-                try:
-                    candidate.unlink()
-                except OSError:
-                    pass
-                raise
+            except FileExistsError:
+                continue
+    finally:
+        if staged_tmp is not None and staged_tmp.exists():
+            try:
+                staged_tmp.unlink()
+            except OSError:
+                pass
 
     raise OSError(f"충돌 없는 이동 경로를 찾을 수 없습니다: {desired_dst}")
 
 
 def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
-    """강제 종료로 남은 'pending' 이력을 프로세스 간 잠금 하에 실제 디스크 상태와 대조해 정리합니다."""
+    """강제 종료로 남은 'pending' 이력을 SHA-256 검증으로 실제 디스크 상태와 대조해 정리합니다."""
     with _acquire_state_lock(history_path):
         if not history_path.exists():
             return 0
@@ -738,12 +780,30 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
             if rec.get("status") == "pending":
                 src = Path(rec.get("src", ""))
                 dst = Path(rec.get("dst", ""))
-                if dst.exists():
-                    rec["status"] = "committed"
-                    reconciled.append(rec)
-                    fixed += 1
-                    log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
+                expected_sha = rec.get("src_sha256")
+
+                if dst.exists() and not src.exists():
+                    # 목적지 파일이 실제로 이 작업의 완전한 원본과 일치할 때만 committed 승격
+                    dst_sha = _sha256_file(dst) if expected_sha else None
+                    if not expected_sha or dst_sha == expected_sha:
+                        rec["status"] = "committed"
+                        reconciled.append(rec)
+                        fixed += 1
+                        log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
+                    else:
+                        # 목적지 파일이 다른 파일이거나 미완성 파일 -> 절대 복구 대상으로 승격하지 않음
+                        fixed += 1
+                        log_message(
+                            f"[이력제외] 목적지 파일 해시 불일치로 미확정 기록 제외: {dst.name}",
+                            log_path,
+                        )
                 elif src.exists():
+                    # 원본이 아직 남아 있음(이동 전 종료 또는 링크 후 unlink 전 종료)
+                    if dst.exists() and expected_sha and _sha256_file(dst) == expected_sha:
+                        try:
+                            dst.unlink()
+                        except OSError:
+                            pass
                     fixed += 1
                     log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
                 else:
@@ -806,6 +866,7 @@ def process_file(
         csv_path = target_root / csv_name
 
         op_id = uuid.uuid4().hex[:12]
+        src_sha256 = None if dry_run else _sha256_file(src)
         record: dict[str, Any] = {
             "op_id": op_id,
             "status": "pending",
@@ -816,6 +877,8 @@ def process_file(
             "method": result.method,
             "reason": result.reason,
         }
+        if src_sha256:
+            record["src_sha256"] = src_sha256
         if will_record_ledger:
             record["ledger_csv"] = str(csv_path.resolve())
 
@@ -826,7 +889,7 @@ def process_file(
             )
             return record
 
-        # 1) 안전성: 이동 전에 pending 이력을 먼저 기록+fsync (실패 시 파일 이동 중단)
+        # 1) 안전성: 이동 전에 pending 이력(원본 SHA-256 포함)을 먼저 기록+fsync
         try:
             append_history(history_path, record)
         except OSError as exc:
@@ -836,9 +899,30 @@ def process_file(
             )
             return None
 
-        # 2) 덮어쓰기 불가능한 원자적 이동 수행 (실패 시 pending 이력 제거)
+        # 2) 덮어쓰기 불가능한 원자적 이동 수행
+        # 이름 충돌로 대체 후보(_2 등)를 시도할 때 이동 전에 pending.dst를 먼저 갱신
+        last_recorded_dst = [record["dst"]]
+
+        def _sync_pending_candidate(cand: Path) -> None:
+            cand_str = str(cand.resolve())
+            if cand_str != last_recorded_dst[0]:
+                record["dst"] = cand_str
+                _update_history_status(
+                    history_path,
+                    op_id,
+                    "pending",
+                    fallback_record=record,
+                    updated_dst=cand_str,
+                )
+                last_recorded_dst[0] = cand_str
+
         try:
-            actual_dst, _ = _safe_move_no_overwrite(src, dst, conflict_suffix="")
+            actual_dst, _ = _safe_move_no_overwrite(
+                src,
+                dst,
+                conflict_suffix="",
+                before_claim=_sync_pending_candidate,
+            )
         except OSError as exc:
             _update_history_status(history_path, op_id, None)
             log_message(f"[이동실패] {src.name} 이동 중 오류 발생: {exc}", log_path)

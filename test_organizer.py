@@ -318,6 +318,116 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         assert restored_race.exists(), "충돌 시 _복구 경로로 재시도해 예전 파일도 보존해야 함"
         assert restored_race.read_text(encoding="utf-8") == "OLD_ARCHIVED_DATA"
 
+        # 크래시 회귀 테스트 3: 이름 충돌로 대체 경로(_2)에 이동한 직후 committed 기록 전 종료
+        col_dir = tmp_path / "crash_collision"
+        col_watch = col_dir / "Downloads"
+        col_target = col_dir / "Sorted"
+        col_watch.mkdir(parents=True)
+        col_cfg = dict(base_cfg)
+        col_cfg["watch_dir"] = str(col_watch)
+        col_cfg["target_root"] = str(col_target)
+        col_hist = col_dir / organizer.HISTORY_FILENAME
+        col_log = col_dir / organizer.LOG_FILENAME
+        col_classifier = organizer.HybridClassifier(col_cfg, force_no_ai=True, log_path=col_log)
+
+        col_src = col_watch / "견적서_충돌.txt"
+        col_src.write_text("MY_REAL_ORIGINAL_FILE", encoding="utf-8")
+
+        orig_link2 = organizer.os.link
+        orig_update_status = organizer._update_history_status
+        col_injected = {"done": False, "other_path": None}
+
+        def inject_collision_at_dest(src_str, dst_str):
+            if not col_injected["done"] and Path(dst_str).name.endswith("견적서_충돌.txt"):
+                col_injected["done"] = True
+                col_injected["other_path"] = Path(dst_str)
+                Path(dst_str).write_text("OTHER_UNRELATED_FILE", encoding="utf-8")
+            return orig_link2(src_str, dst_str)
+
+        def crash_before_commit(h_path, op_id, new_status, **kwargs):
+            if new_status == "committed":
+                raise RuntimeError("SIMULATED_CRASH_BEFORE_COMMIT")
+            return orig_update_status(h_path, op_id, new_status, **kwargs)
+
+        try:
+            with (
+                patch("organizer.os.link", side_effect=inject_collision_at_dest),
+                patch("organizer._update_history_status", side_effect=crash_before_commit),
+            ):
+                organizer.process_file(
+                    src=col_src,
+                    cfg=col_cfg,
+                    classifier=col_classifier,
+                    history_path=col_hist,
+                    batch_id="b-col-crash",
+                    dry_run=False,
+                    log_path=col_log,
+                )
+        except RuntimeError as exc:
+            assert "SIMULATED_CRASH_BEFORE_COMMIT" in str(exc)
+
+        other_file = col_injected["other_path"]
+        assert other_file is not None and other_file.exists()
+        assert not col_src.exists(), "원본은 _2 경로로 이동 완료된 상태여야 함"
+
+        # 재시작 후 Undo: 다른 파일(other_file)은 건드리지 않고, 실제 _2 파일만 정확히 복구해야 함
+        organizer.run_undo(col_hist, undo_all=False, log_path=col_log)
+        assert other_file.exists() and other_file.read_text(encoding="utf-8") == "OTHER_UNRELATED_FILE"
+        assert col_src.exists() and col_src.read_text(encoding="utf-8") == "MY_REAL_ORIGINAL_FILE"
+        assert not list((col_target / "업무/견적_계약").glob("*_2.txt"))
+
+        # 크래시 회귀 테스트 4: 볼륨 간 복사(EXDEV) 도중 3바이트만 쓰고 자식 프로세스 강제 종료
+        exdev_dir = tmp_path / "crash_exdev"
+        exdev_watch = exdev_dir / "Downloads"
+        exdev_target = exdev_dir / "Sorted"
+        exdev_watch.mkdir(parents=True)
+        exdev_cfg = dict(base_cfg)
+        exdev_cfg["watch_dir"] = str(exdev_watch)
+        exdev_cfg["target_root"] = str(exdev_target)
+        exdev_cfg_path = exdev_dir / "config.yaml"
+        exdev_cfg_path.write_text(_yaml.safe_dump(exdev_cfg, allow_unicode=True), encoding="utf-8")
+        exdev_hist = exdev_dir / organizer.HISTORY_FILENAME
+        exdev_log = exdev_dir / organizer.LOG_FILENAME
+
+        exdev_src = exdev_watch / "견적서_볼륨간.txt"
+        exdev_src.write_text("COMPLETE_100_PERCENT_ORIGINAL_CONTENT", encoding="utf-8")
+
+        child_code = (
+            "import errno, os, shutil, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+            "import organizer\n"
+            "orig_link = os.link\n"
+            "def fake_link(s, d):\n"
+            "    if Path(s).name == '견적서_볼륨간.txt':\n"
+            "        raise OSError(errno.EXDEV, 'Invalid cross-device link')\n"
+            "    return orig_link(s, d)\n"
+            "def crash_copy(fsrc, fdst, length=0):\n"
+            "    fdst.write(fsrc.read(3))\n"
+            "    fdst.flush()\n"
+            "    os._exit(137)\n"
+            "os.link = fake_link\n"
+            "shutil.copyfileobj = crash_copy\n"
+            f"cfg = organizer.load_config(Path({str(exdev_cfg_path)!r}))\n"
+            f"hist = Path({str(exdev_hist)!r})\n"
+            f"logp = Path({str(exdev_log)!r})\n"
+            "clf = organizer.HybridClassifier(cfg, force_no_ai=True, log_path=logp)\n"
+            f"organizer.process_file(Path({str(exdev_src)!r}), cfg, clf, hist, 'b-exdev', False, False, logp)\n"
+        )
+        child = subprocess.run([sys.executable, "-X", "utf8", "-c", child_code], timeout=15)
+        assert child.returncode == 137
+
+        # 최종 목적지 파일은 공개되지 않았어야 하고, 원본은 온전히 남아 있어야 함
+        assert exdev_src.exists()
+        assert exdev_src.read_text(encoding="utf-8") == "COMPLETE_100_PERCENT_ORIGINAL_CONTENT"
+        assert not list((exdev_target / "업무/견적_계약").glob("*견적서_볼륨간*.txt"))
+
+        # 재시작 후 Undo: 3바이트 미완성 파일을 _복구로 옮기지 않고, 잔여 pending만 정리해야 함
+        organizer.run_undo(exdev_hist, undo_all=False, log_path=exdev_log)
+        assert exdev_src.read_text(encoding="utf-8") == "COMPLETE_100_PERCENT_ORIGINAL_CONTENT"
+        assert not list(exdev_watch.glob("*_복구*"))
+        assert organizer._read_history_entries(exdev_hist) == []
+
 
 def _find_korean_font() -> str | None:
     candidates = [
