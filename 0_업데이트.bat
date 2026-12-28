@@ -9,7 +9,14 @@ if errorlevel 1 goto git_err
 
 if not exist ".venv\Scripts\pip.exe" goto done
 echo [2/2] Updating Python packages...
+".venv\Scripts\python.exe" -c "import rapidocr" 2>nul
+if errorlevel 1 goto update_lite
 ".venv\Scripts\pip.exe" install -q -r requirements.txt
+if errorlevel 1 goto pip_err
+goto done
+
+:update_lite
+".venv\Scripts\pip.exe" install -q -r requirements-lite.txt
 if errorlevel 1 goto pip_err
 
 :done

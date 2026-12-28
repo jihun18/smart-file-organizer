@@ -57,7 +57,14 @@ def _open_path_in_os(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+import argparse
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="다운로드 폴더 자동 정리 비서 (시스템 트레이)")
+    parser.add_argument("--no-ai", action="store_true", help="Ollama 로컬 AI 없이 규칙 기반으로만 가볍게 실행")
+    args = parser.parse_args()
+
     base_dir = Path(__file__).parent
     config_path = base_dir / "config.yaml"
     history_path = base_dir / HISTORY_FILENAME
@@ -69,9 +76,9 @@ def main() -> int:
     watch_dir.mkdir(parents=True, exist_ok=True)
     target_root.mkdir(parents=True, exist_ok=True)
 
-    classifier = HybridClassifier(cfg, log_path=log_path)
+    classifier = HybridClassifier(cfg, force_no_ai=args.no_ai, log_path=log_path)
     ai_ok = classifier.check_ollama()
-    ai_label = cfg["ollama"].get("model", "qwen2.5:3b") if ai_ok else "규칙모드"
+    ai_label = cfg["ollama"].get("model", "qwen2.5:3b") if ai_ok else "가벼운 규칙모드"
 
     handler = DownloadEventHandler(
         cfg=cfg,
