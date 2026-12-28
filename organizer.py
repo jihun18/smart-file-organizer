@@ -516,25 +516,95 @@ class HybridClassifier:
                 logger=self._log,
             )
         text_lower = text.lower()
+        non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        title_lower = " ".join(non_empty_lines[:2])[:160].lower()
+        lead_lower = text_lower[:350]
+        header_space = f"{filename_lower.replace('_', ' ')} {title_lower}"
 
-        # 3) 키워드 점수 계산 (파일명 가중치 2, 본문/OCR 가중치 1)
-        scored: list[tuple[int, str, list[str]]] = []
+        # 3) 문서 역할·위치 가중치 기반 키워드 점수 계산
+        #    - role_signals(문서 역할 단서): 파일명/제목 +4, 도입부 +3, 본문 +2
+        #    - keywords(일반 키워드):       파일명/제목 +3, 도입부 +2, 본문 +1
+        #    - weak_keywords(약한 단서):    다른 주 단서가 1개 이상 일치할 때만 +1
+        scored: list[tuple[int, str, list[str], int, dict[str, Any]]] = []
         for cat in self.categories:
+            role_signals = cat.get("role_signals", [])
             keywords = cat.get("keywords", [])
-            if not keywords:
+            weak_keywords = cat.get("weak_keywords", [])
+            if not role_signals and not keywords:
                 continue
+
             score = 0
+            role_hit_count = 0
+            primary_hit_count = 0
             hits: list[str] = []
-            for kw in keywords:
-                kw_l = kw.lower()
+            seen_terms: set[str] = set()
+
+            for kw in role_signals:
+                kw_l = str(kw).lower()
+                if not kw_l or kw_l in seen_terms:
+                    continue
                 if kw_l in filename_lower:
+                    score += 4
+                    role_hit_count += 1
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
+                    hits.append(f"파일명역할:{kw}")
+                elif kw_l in title_lower:
+                    score += 4
+                    role_hit_count += 1
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
+                    hits.append(f"제목역할:{kw}")
+                elif kw_l in lead_lower:
+                    score += 3
+                    role_hit_count += 1
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
+                    hits.append(f"도입역할:{kw}")
+                elif kw_l in text_lower:
                     score += 2
+                    role_hit_count += 1
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
+                    hits.append(f"본문역할:{kw}")
+
+            for kw in keywords:
+                kw_l = str(kw).lower()
+                if not kw_l or kw_l in seen_terms:
+                    continue
+                if kw_l in filename_lower:
+                    score += 3
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
                     hits.append(f"파일명:{kw}")
+                elif kw_l in title_lower:
+                    score += 3
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
+                    hits.append(f"제목:{kw}")
+                elif kw_l in lead_lower:
+                    score += 2
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
+                    hits.append(f"도입:{kw}")
                 elif kw_l in text_lower:
                     score += 1
+                    primary_hit_count += 1
+                    seen_terms.add(kw_l)
                     hits.append(f"본문:{kw}")
+
+            if primary_hit_count > 0:
+                for kw in weak_keywords:
+                    kw_l = str(kw).lower()
+                    if not kw_l or kw_l in seen_terms:
+                        continue
+                    if kw_l in filename_lower or kw_l in text_lower:
+                        score += 1
+                        seen_terms.add(kw_l)
+                        hits.append(f"보조:{kw}")
+
             if score > 0:
-                scored.append((score, cat["name"], hits))
+                scored.append((score, cat["name"], hits, role_hit_count, cat))
 
         tie_reason = ""
         if scored:
@@ -542,17 +612,23 @@ class HybridClassifier:
             top_score = scored[0][0]
             top_matches = [item for item in scored if item[0] == top_score]
             if len(top_matches) == 1:
-                _, best_cat, matched_words = top_matches[0]
-                return ClassificationResult(
-                    category=best_cat,
-                    suggested_stem=None,
-                    method="rule_keyword",
-                    reason=f"키워드 일치 ({', '.join(matched_words[:3])})",
-                    extracted_text=text,
-                )
-            # 동점이면 임의로 첫 카테고리를 고르지 않고 AI 또는 확인필요로 넘김
-            tied_names = ", ".join(m[1] for m in top_matches[:3])
-            tie_reason = f"키워드 동점({tied_names}) - 확인필요"
+                _, best_cat, matched_words, role_hits, best_cat_cfg = top_matches[0]
+                defer_terms = [str(t).lower() for t in best_cat_cfg.get("defer_if_title_has", [])]
+                matched_defer = next((t for t in defer_terms if t and t in header_space), None)
+                if matched_defer and role_hits == 0:
+                    tie_reason = f"문서 역할 보류({best_cat} 후보이나 '{matched_defer}' 안내/체크리스트) - 확인필요"
+                else:
+                    return ClassificationResult(
+                        category=best_cat,
+                        suggested_stem=None,
+                        method="rule_keyword",
+                        reason=f"키워드 일치 ({', '.join(matched_words[:3])})",
+                        extracted_text=text,
+                    )
+            else:
+                # 동점이면 임의로 첫 카테고리를 고르지 않고 AI 또는 확인필요로 넘김
+                tied_names = ", ".join(m[1] for m in top_matches[:3])
+                tie_reason = f"키워드 동점({tied_names}) - 확인필요"
 
         # 4) 일반 이미지(영수증/문서 키워드 없음)는 이미지 폴더로 이동
         if is_image and not tie_reason:

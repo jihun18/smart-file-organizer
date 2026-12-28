@@ -1098,10 +1098,26 @@ def run_tests() -> None:
     assert bench_lite["total"] == 30
     assert bench_lite["misrouted"] == 0, f"Lite 벤치마크 오이동 발생: {bench_lite}"
     assert bench_lite["correct"] >= 24, f"Lite 벤치마크 정분류율 하락: {bench_lite}"
+    assert bench_lite["auto_precision_pct"] == 100.0
     print(
-        f"[분류 품질 벤치마크 Lite 통과] 정분류 {bench_lite['accuracy_pct']}% "
-        f"({bench_lite['correct']}/{bench_lite['total']}), "
-        f"오이동 {bench_lite['misroute_pct']}%, 확인필요 {bench_lite['unsorted_pct']}%"
+        f"[분류 품질 벤치마크 Lite 통과] 정밀도 {bench_lite['auto_precision_pct']}%, "
+        f"정분류 {bench_lite['accuracy_pct']}% ({bench_lite['correct']}/{bench_lite['total']}), "
+        f"오이동 {bench_lite['misrouted']}건, 확인필요 {bench_lite['unsorted_pct']}%"
+    )
+
+    # 별도 혼동 평가셋(영수증↔여행, 회의록↔안내문, 계약서↔가이드 등 18건) 회귀 검증
+    confusion_cases = benchmark_classification._load_external_cases(
+        Path(__file__).parent / "datasets" / "confusion_eval.json"
+    )
+    bench_conf = benchmark_classification.evaluate_mode(base_cfg, "lite", cases=confusion_cases)
+    assert bench_conf["total"] == 18
+    assert bench_conf["misrouted"] == 0, f"혼동 평가셋 오이동 발생: {bench_conf}"
+    assert bench_conf["auto_precision_pct"] == 100.0
+    assert bench_conf["correct"] == 18, f"혼동 평가셋 기대치 불일치: {bench_conf}"
+    print(
+        f"[혼동 평가셋 Lite 통과] 정밀도 {bench_conf['auto_precision_pct']}%, "
+        f"정분류 {bench_conf['accuracy_pct']}% ({bench_conf['correct']}/{bench_conf['total']}), "
+        f"오이동 {bench_conf['misrouted']}건"
     )
 
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")

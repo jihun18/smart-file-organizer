@@ -401,6 +401,9 @@ def evaluate_mode(
     misrouted = 0
     unsorted_total = 0
     deferred = 0
+    auto_moved = 0
+    auto_correct = 0
+    confusion_counts: dict[str, int] = {}
     total_ms = 0.0
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -421,16 +424,22 @@ def evaluate_mode(
             is_unsorted = predicted == unsorted_name
             if is_unsorted:
                 unsorted_total += 1
+            else:
+                auto_moved += 1
 
             if predicted == case.expected:
                 outcome = "correct"
                 correct += 1
+                if not is_unsorted:
+                    auto_correct += 1
             elif is_unsorted:
                 outcome = "deferred"
                 deferred += 1
             else:
                 outcome = "misrouted"
                 misrouted += 1
+                pair_key = f"{case.expected} → {predicted}"
+                confusion_counts[pair_key] = confusion_counts.get(pair_key, 0) + 1
 
             records.append(
                 {
@@ -459,6 +468,8 @@ def evaluate_mode(
         if len(embed_latencies) > 1
         else None
     )
+    auto_precision_pct = round((auto_correct / auto_moved) * 100.0, 1) if auto_moved else 100.0
+    confusion_pairs = sorted(confusion_counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
     return {
         "mode": mode,
@@ -469,6 +480,10 @@ def evaluate_mode(
         "misrouted": misrouted,
         "deferred": deferred,
         "unsorted_total": unsorted_total,
+        "auto_moved": auto_moved,
+        "auto_correct": auto_correct,
+        "auto_precision_pct": auto_precision_pct,
+        "confusion_pairs": confusion_pairs,
         "accuracy_pct": round((correct / total) * 100.0, 1) if total else 0.0,
         "misroute_pct": round((misrouted / total) * 100.0, 1) if total else 0.0,
         "unsorted_pct": round((unsorted_total / total) * 100.0, 1) if total else 0.0,
@@ -491,20 +506,23 @@ def _mode_label(r: dict[str, Any]) -> str:
 
 def format_markdown_report(results: list[dict[str, Any]]) -> str:
     total_count = next((r.get("total", 0) for r in results if r.get("available")), len(BENCHMARK_CASES))
+    lite_base = next((r for r in results if r.get("mode") == "lite" and r.get("available")), None)
     lines: list[str] = []
     lines.append(f"### 한국어 문서 분류 품질 벤치마크 (샘플 {total_count}건)")
     lines.append("")
     lines.append(
-        "| 모드 | 정분류율 | 잘못된 폴더 판정 | 확인필요 비율 (그중 보류) | 평균 분류 시간 |"
+        "| 모드 | 자동 이동 정밀도 | 잘못 옮긴 건수 | 정분류율 | 확인필요 (보류) | 평균 분류 시간 |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
     for r in results:
         if not r.get("available"):
-            lines.append(f"| **{_mode_label(r)}** | 미실행 | - | - | {r.get('error', '')} |")
+            lines.append(f"| **{_mode_label(r)}** | 미실행 | - | - | - | {r.get('error', '')} |")
             continue
         lines.append(
-            f"| **{_mode_label(r)}** | **{r['accuracy_pct']}%** ({r['correct']}/{r['total']}) "
-            f"| **{r['misroute_pct']}%** ({r['misrouted']}/{r['total']}) "
+            f"| **{_mode_label(r)}** "
+            f"| **{r['auto_precision_pct']}%** ({r['auto_correct']}/{r['auto_moved']}) "
+            f"| **{r['misrouted']}건** ({r['misroute_pct']}%) "
+            f"| {r['accuracy_pct']}% ({r['correct']}/{r['total']}) "
             f"| {r['unsorted_pct']}% ({r['unsorted_total']}/{r['total']}, 보류 {r['deferred']}건) "
             f"| {r['avg_ms']} ms/건 |"
         )
@@ -514,15 +532,24 @@ def format_markdown_report(results: list[dict[str, Any]]) -> str:
         if not r.get("available"):
             continue
         label = _mode_label(r)
+        if lite_base is not None and r["mode"] != "lite":
+            def_delta = lite_base["deferred"] - r["deferred"]
+            mis_delta = r["misrouted"] - lite_base["misrouted"]
+            lines.append(
+                f"- **{label} vs Lite:** 보류 감소 **{def_delta:+d}건**, 잘못 옮긴 건수 변화 **{mis_delta:+d}건**"
+            )
         if r["mode"] == "embedding" and r.get("embed_calls"):
             lines.append(
                 f"- **{label} 호출 시간:** 총 {r['embed_calls']}회 (`/api/embed`), "
                 f"첫 호출 {r['first_embed_ms']} ms, "
                 f"후속 호출 평균 {r['subsequent_embed_avg_ms']} ms"
             )
-            lines.append("")
+        if r.get("confusion_pairs"):
+            pairs_str = ", ".join(f"{pair} ({cnt}건)" for pair, cnt in r["confusion_pairs"])
+            lines.append(f"- **{label} 혼동 폴더 쌍:** {pairs_str}")
         misses = [rec for rec in r["records"] if rec["outcome"] != "correct"]
         if misses:
+            lines.append("")
             lines.append(f"#### {label} 미일치/보류 상세 ({len(misses)}건)")
             for rec in misses:
                 tag = "오분류" if rec["outcome"] == "misrouted" else "확인필요 보류"
