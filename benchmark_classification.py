@@ -1,0 +1,510 @@
+"""
+한국어 문서 분류 품질 벤치마크 스크립트
+
+계약서·견적서·공문·기획/보고·개발·학습·영수증·여행·일상 메모 등
+실제 다운로드 폴더 상황을 모사한 30건의 한국어 샘플로
+Lite(규칙 전용) 모드와 Ollama(로컬 AI) 모드의
+정분류율, 오이동률, 확인필요 비율, 평균 처리 시간을 비교 측정합니다.
+
+사용 예:
+  python -X utf8 benchmark_classification.py --mode lite
+  python -X utf8 benchmark_classification.py --mode ollama
+  python -X utf8 benchmark_classification.py --mode both --markdown
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import zipfile
+from typing import Any
+
+from docx import Document
+from openpyxl import Workbook
+from pptx import Presentation
+
+import organizer
+
+
+@dataclass(frozen=True)
+class BenchmarkCase:
+    case_id: str
+    filename: str
+    file_type: str  # "txt" | "docx" | "pptx" | "xlsx" | "hwpx"
+    content: str
+    expected: str
+    group: str
+    note: str = ""
+
+
+BENCHMARK_CASES: list[BenchmarkCase] = [
+    # 1) 명확한 업무 문서 (10건)
+    BenchmarkCase(
+        "W01",
+        "2026_홈페이지_리뉴얼_견적서.docx",
+        "docx",
+        "수신: (주)가나다 컴퍼니\n프로젝트 견적서 및 공급가액 단가표 안내드립니다. 합계 12,000,000원(VAT 별도).",
+        "업무/견적_계약",
+        "업무_명확",
+    ),
+    BenchmarkCase(
+        "W02",
+        "doc_202612.docx",
+        "docx",
+        "소프트웨어 유지보수 계약서\n갑과 을은 아래와 같이 용역 계약 및 납품서 발행 조건을 합의한다.",
+        "업무/견적_계약",
+        "업무_명확",
+        note="무의미한 파일명 + 본문 추출",
+    ),
+    BenchmarkCase(
+        "W03",
+        "2027_신규서비스_기획안.pptx",
+        "pptx",
+        "2027년 신규 모바일 서비스 기획안 및 추진계획 발표자료",
+        "업무/기획_보고",
+        "업무_명확",
+    ),
+    BenchmarkCase(
+        "W04",
+        "final_v3.pptx",
+        "pptx",
+        "12월 월간보고 및 프로젝트 결과보고서 요약 - 핵심 지표 달성 현황",
+        "업무/기획_보고",
+        "업무_명확",
+        note="무의미한 파일명 + PPTX 추출",
+    ),
+    BenchmarkCase(
+        "W05",
+        "download_14.hwpx",
+        "hwpx",
+        "사내 정보보안 규정 개정 안내문 및 부서별 협조전 발송의 건",
+        "업무/공문_행정",
+        "업무_명확",
+        note="무의미한 파일명 + HWPX 추출",
+    ),
+    BenchmarkCase(
+        "W06",
+        "재직증명서_신청서.txt",
+        "txt",
+        "인사팀 제출용 경력증명 및 재직증명서 발급 신청서 양식입니다.",
+        "업무/공문_행정",
+        "업무_명확",
+    ),
+    BenchmarkCase(
+        "W07",
+        "payment_api_v2.txt",
+        "txt",
+        "결제 연동 REST API명세 및 시스템 아키텍처 설계서. OAuth2 토큰 갱신 매뉴얼 포함.",
+        "업무/개발_기술",
+        "업무_명확",
+    ),
+    BenchmarkCase(
+        "W08",
+        "mcu_board_rev3.txt",
+        "txt",
+        "임베디드 펌웨어 부트로더 디버깅 가이드 및 UART 핀맵 기술명세",
+        "업무/개발_기술",
+        "업무_명확",
+    ),
+    BenchmarkCase(
+        "W09",
+        "세금계산서_12월분.xlsx",
+        "xlsx",
+        "전자세금계산서 발행 내역 - 공급가액 3,500,000원, 발주서 번호 PO-2026-1201",
+        "업무/견적_계약",
+        "업무_명확",
+    ),
+    BenchmarkCase(
+        "W10",
+        "채용공고_협조전.txt",
+        "txt",
+        "2027년 상반기 신입사원 공개채용 공고 안내문 및 면접관 협조전",
+        "업무/공문_행정",
+        "업무_명확",
+    ),
+    # 2) 금융·영수증·명세서 (5건)
+    BenchmarkCase(
+        "F01",
+        "export_202612.xlsx",
+        "xlsx",
+        "2026-12-20 현대카드 이용 명세서 승인금액 125,000원 카드대금 결제예정",
+        "일상/금융_영수증",
+        "금융_영수증",
+    ),
+    BenchmarkCase(
+        "F02",
+        "스타벅스_영수증.txt",
+        "txt",
+        "스타벅스 강남역점 영수증\n거래일자: 2026-12-25\n합계: 14,500원",
+        "일상/금융_영수증",
+        "금융_영수증",
+    ),
+    BenchmarkCase(
+        "F03",
+        "이체확인증_월세.txt",
+        "txt",
+        "신한은행 이체확인 내역서 - 수취인 홍길동, 납부확인 금액 650,000원",
+        "일상/금융_영수증",
+        "금융_영수증",
+    ),
+    BenchmarkCase(
+        "F04",
+        "연말정산_간소화.txt",
+        "txt",
+        "2026년 귀속 연말정산 원천징수 및 보험증권 공제 자료",
+        "일상/금융_영수증",
+        "금융_영수증",
+    ),
+    BenchmarkCase(
+        "F05",
+        "kakaopay_1225.txt",
+        "txt",
+        "카카오페이 결제완료 안내\n가맹점: 올리브영 명동점\n일시불 28,400원 결제되었습니다 (2026-12-25).",
+        "일상/금융_영수증",
+        "경계_AI유리",
+        note="키워드(영수증/명세서) 없는 결제 내역",
+    ),
+    # 3) 학습·시험·자격증 (4건)
+    BenchmarkCase(
+        "S01",
+        "[공개자료]임베디드SW개발_L5_20V1.txt",
+        "txt",
+        "과정평가형 국가기술자격 외부평가 공개문제 - 임베디드SW개발 산업기사",
+        "학습/시험_자격증",
+        "학습_시험",
+    ),
+    BenchmarkCase(
+        "S02",
+        "정보처리기사_기출문제_2026.txt",
+        "txt",
+        "2026년 3회 정보처리기사 필기 기출문제 및 모의고사 해설집",
+        "학습/시험_자격증",
+        "학습_시험",
+    ),
+    BenchmarkCase(
+        "S03",
+        "NCS_네트워크_학습모듈.txt",
+        "txt",
+        "NCS 기반 네트워크 구축 학습모듈 강의자료 및 평가문제",
+        "학습/시험_자격증",
+        "학습_시험",
+    ),
+    BenchmarkCase(
+        "S04",
+        "study_note_04.txt",
+        "txt",
+        "SQLD 필기 대비 암기 요약노트: 정규화(1NF~BCNF), 조인 실행계획, 인덱스 튜닝 핵심 정리",
+        "학습/시험_자격증",
+        "경계_AI유리",
+        note="키워드 없는 공부 요약노트",
+    ),
+    # 4) 여행·예약 (3건)
+    BenchmarkCase(
+        "T01",
+        "대한항공_예약확인.txt",
+        "txt",
+        "인천-도쿄 왕복 항공권 예약확인서 및 전자 탑승권 안내",
+        "일상/여행_예약",
+        "여행_예약",
+    ),
+    BenchmarkCase(
+        "T02",
+        "오사카_호텔_바우처.txt",
+        "txt",
+        "난바 오리엔탈 호텔 숙박 바우처 - 체크인 2027-01-10, 예약번호 OSK-9912",
+        "일상/여행_예약",
+        "여행_예약",
+    ),
+    BenchmarkCase(
+        "T03",
+        "memo_jeju.txt",
+        "txt",
+        "제주도 서귀포 2박 3일 가족 나들이 코스: 첫날 성산일출봉, 둘째날 우도 배편 및 렌터카 반납",
+        "일상/여행_예약",
+        "경계_AI유리",
+        note="키워드 없는 여행 일정 메모",
+    ),
+    # 5) 모호한 문맥 / 일상 메모 (5건)
+    BenchmarkCase(
+        "M01",
+        "meeting_draft.txt",
+        "txt",
+        "내일 오후 2시 팀장님과 신규 기능 출시 일정 조율, QA 이슈 점검 및 다음 주 업무 분배 논의 예정",
+        "업무/기획_보고",
+        "경계_AI유리",
+        note="명시 키워드 없는 업무 미팅 메모",
+    ),
+    BenchmarkCase(
+        "M02",
+        "maintenance_terms.txt",
+        "txt",
+        "첨부드린 연간 유지보수 용역 조건 검토 부탁드립니다. 월 정산 금액 150만원, 기간 1년, 지연 배상금 조항 포함.",
+        "업무/견적_계약",
+        "경계_AI유리",
+        note="명시 키워드 없는 계약 조건 초안",
+    ),
+    BenchmarkCase(
+        "M03",
+        "hr_welfare_2027.txt",
+        "txt",
+        "2027년 1월 연차 촉진 일정 및 사내 복리후생 제도 변경 사항 안내드립니다. 문의는 인사총무팀으로 바랍니다.",
+        "업무/공문_행정",
+        "경계_AI유리",
+        note="명시 키워드 없는 사내 인사 안내",
+    ),
+    BenchmarkCase(
+        "M04",
+        "memo_grocery.txt",
+        "txt",
+        "오늘 퇴근길 장보기 목록: 우유 1L, 계란 한 판, 양파, 대파, 삼겹살 600g, 두부, 치약",
+        "확인필요",
+        "일상_보류",
+        note="개인 장보기 메모 -> 보류가 정답",
+    ),
+    BenchmarkCase(
+        "M05",
+        "weekend_books.txt",
+        "txt",
+        "주말에 읽을 소설 추천 목록과 넷플릭스 영화 감상 짧은 메모. 다음 주 도서관 반납 잊지 말기.",
+        "확인필요",
+        "일상_보류",
+        note="개인 취미 메모 -> 보류가 정답",
+    ),
+    # 6) 키워드 충돌 / 함정 케이스 (3건)
+    BenchmarkCase(
+        "C01",
+        "외부평가_계약테이블_예시문제.txt",
+        "txt",
+        "정보처리산업기사 외부평가 공개문제 및 모의고사: 데이터베이스 계약 테이블 정규화 풀이",
+        "학습/시험_자격증",
+        "충돌_함정",
+        note="본문에 계약 언급이 있으나 시험 문제",
+    ),
+    BenchmarkCase(
+        "C02",
+        "주간보고_회의록_출장정산.txt",
+        "txt",
+        "주간보고 회의록: 12월 프로젝트 추진계획 점검 및 팀원 출장비 영수증 제출 마감 안내",
+        "업무/기획_보고",
+        "충돌_함정",
+        note="본문에 영수증 언급이 있으나 주간 회의록",
+    ),
+    BenchmarkCase(
+        "C03",
+        "출장_호텔_결제영수증.txt",
+        "txt",
+        "신라스테이 숙박 결제 영수증 - 승인금액 185,000원, 카드대금 청구서 확인용",
+        "일상/금융_영수증",
+        "충돌_함정",
+        note="파일명에 호텔이 있으나 결제 영수증",
+    ),
+]
+
+
+def _materialize_case(case: BenchmarkCase, base_dir: Path) -> Path:
+    path = base_dir / case.filename
+    if case.file_type == "txt":
+        path.write_text(case.content, encoding="utf-8")
+    elif case.file_type == "docx":
+        doc = Document()
+        for line in case.content.splitlines():
+            doc.add_paragraph(line)
+        doc.save(str(path))
+    elif case.file_type == "pptx":
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[1])
+        slide.shapes.title.text = case.content
+        prs.save(str(path))
+    elif case.file_type == "xlsx":
+        wb = Workbook()
+        ws = wb.active
+        ws["A1"] = case.content
+        wb.save(str(path))
+    elif case.file_type == "hwpx":
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f"<sec><p><t>{case.content}</t></p></sec>"
+        )
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("Contents/section0.xml", xml.encode("utf-8"))
+    else:
+        raise ValueError(f"Unsupported file_type: {case.file_type}")
+    return path
+
+
+def evaluate_mode(
+    cfg: dict[str, Any],
+    mode: str,
+    cases: list[BenchmarkCase] = BENCHMARK_CASES,
+) -> dict[str, Any]:
+    """지정한 모드('lite' 또는 'ollama')로 전체 샘플셋을 평가합니다."""
+    force_no_ai = mode == "lite"
+    classifier = organizer.HybridClassifier(cfg, force_no_ai=force_no_ai, log_path=None)
+
+    ollama_available = False
+    ollama_model = None
+    if mode == "ollama":
+        ollama_available = classifier.check_ollama()
+        ollama_model = cfg.get("ollama", {}).get("model")
+        if not ollama_available:
+            return {
+                "mode": mode,
+                "available": False,
+                "error": "Ollama 서버가 실행 중이 아니거나 설치된 모델이 없습니다.",
+            }
+
+    unsorted_name = cfg.get("unsorted_folder", "확인필요")
+    records: list[dict[str, Any]] = []
+    correct = 0
+    misrouted = 0
+    unsorted_total = 0
+    deferred = 0
+    total_ms = 0.0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for case in cases:
+            sample_path = _materialize_case(case, tmp_dir)
+            t0 = time.perf_counter()
+            res = classifier.classify(sample_path)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            total_ms += elapsed_ms
+
+            predicted = res.category
+            is_unsorted = predicted == unsorted_name
+            if is_unsorted:
+                unsorted_total += 1
+
+            if predicted == case.expected:
+                outcome = "correct"
+                correct += 1
+            elif is_unsorted:
+                outcome = "deferred"
+                deferred += 1
+            else:
+                outcome = "misrouted"
+                misrouted += 1
+
+            records.append(
+                {
+                    "id": case.case_id,
+                    "filename": case.filename,
+                    "group": case.group,
+                    "expected": case.expected,
+                    "predicted": predicted,
+                    "method": res.method,
+                    "outcome": outcome,
+                    "elapsed_ms": round(elapsed_ms, 2),
+                    "reason": res.reason,
+                    "note": case.note,
+                }
+            )
+
+    total = len(cases)
+    return {
+        "mode": mode,
+        "available": True,
+        "model": ollama_model if mode == "ollama" else "rules-only",
+        "total": total,
+        "correct": correct,
+        "misrouted": misrouted,
+        "deferred": deferred,
+        "unsorted_total": unsorted_total,
+        "accuracy_pct": round((correct / total) * 100.0, 1) if total else 0.0,
+        "misroute_pct": round((misrouted / total) * 100.0, 1) if total else 0.0,
+        "unsorted_pct": round((unsorted_total / total) * 100.0, 1) if total else 0.0,
+        "deferred_pct": round((deferred / total) * 100.0, 1) if total else 0.0,
+        "avg_ms": round(total_ms / total, 2) if total else 0.0,
+        "records": records,
+    }
+
+
+def format_markdown_report(results: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    lines.append("### 한국어 문서 분류 품질 벤치마크 (샘플 30건)")
+    lines.append("")
+    lines.append(
+        "| 모드 | 정분류율 | 오이동률 (잘못된 폴더) | 확인필요 비율 (그중 보류) | 평균 처리 시간 |"
+    )
+    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+    for r in results:
+        if not r.get("available"):
+            lines.append(f"| **{r['mode']}** | 미실행 | - | - | {r.get('error', '')} |")
+            continue
+        label = "Lite (규칙 전용)" if r["mode"] == "lite" else f"Ollama ({r.get('model')})"
+        lines.append(
+            f"| **{label}** | **{r['accuracy_pct']}%** ({r['correct']}/{r['total']}) "
+            f"| **{r['misroute_pct']}%** ({r['misrouted']}/{r['total']}) "
+            f"| {r['unsorted_pct']}% ({r['unsorted_total']}/{r['total']}, 보류 {r['deferred']}건) "
+            f"| {r['avg_ms']} ms/건 |"
+        )
+    lines.append("")
+
+    for r in results:
+        if not r.get("available"):
+            continue
+        label = "Lite (규칙 전용)" if r["mode"] == "lite" else f"Ollama ({r.get('model')})"
+        misses = [rec for rec in r["records"] if rec["outcome"] != "correct"]
+        if misses:
+            lines.append(f"#### {label} 미일치/보류 상세 ({len(misses)}건)")
+            for rec in misses:
+                tag = "오이동" if rec["outcome"] == "misrouted" else "확인필요 보류"
+                lines.append(
+                    f"- `[{rec['id']}]` **{rec['filename']}** ({tag}): "
+                    f"기대 `{rec['expected']}` → 결과 `{rec['predicted']}` ({rec['reason']})"
+                )
+            lines.append("")
+    return "\n".join(lines).strip()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="한국어 문서 분류 품질 벤치마크")
+    parser.add_argument(
+        "--mode",
+        choices=["lite", "ollama", "both"],
+        default="both",
+        help="평가 모드 (lite: 규칙 전용, ollama: 로컬 AI 포함, both: 둘 다 비교)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path(__file__).parent / "config.yaml",
+        help="설정 파일 경로",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_out",
+        type=Path,
+        default=None,
+        help="상세 결과를 JSON 파일로 저장할 경로",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Markdown 요약 표 형식으로 출력",
+    )
+    args = parser.parse_args()
+
+    cfg = organizer.load_config(args.config)
+    modes = ["lite", "ollama"] if args.mode == "both" else [args.mode]
+    results = [evaluate_mode(cfg, m) for m in modes]
+
+    if args.json_out:
+        args.json_out.write_text(
+            json.dumps(results, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    print(format_markdown_report(results))
+    if args.mode == "ollama" and not results[0].get("available"):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
