@@ -200,20 +200,39 @@ def _extract_hwpx(path: Path, max_chars: int) -> str:
             if preview:
                 return preview[:max_chars]
 
-        # 2) Contents/section*.xml 파싱
+        # 2) Contents/section*.xml 파싱 (문단 <p> 단위로 줄바꿈 보존)
         section_files = sorted(
             n for n in names if n.startswith("Contents/section") and n.endswith(".xml")
         )
         for sec in section_files[:3]:
             root = ET.fromstring(zf.read(sec))
-            for elem in root.iter():
-                if elem.tag.endswith("}t") or elem.tag == "t":
-                    if elem.text and elem.text.strip():
-                        chunks.append(elem.text.strip())
-                        total += len(elem.text)
+            paragraphs = [
+                elem for elem in root.iter() if elem.tag.endswith("}p") or elem.tag == "p"
+            ]
+            if paragraphs:
+                for p_elem in paragraphs:
+                    runs = [
+                        t_elem.text.strip()
+                        for t_elem in p_elem.iter()
+                        if (t_elem.tag.endswith("}t") or t_elem.tag == "t")
+                        and t_elem.text
+                        and t_elem.text.strip()
+                    ]
+                    if runs:
+                        para_text = " ".join(runs)
+                        chunks.append(para_text)
+                        total += len(para_text) + 1
                         if total >= max_chars:
-                            return " ".join(chunks)
-    return " ".join(chunks)
+                            return "\n".join(chunks)
+            else:
+                for elem in root.iter():
+                    if elem.tag.endswith("}t") or elem.tag == "t":
+                        if elem.text and elem.text.strip():
+                            chunks.append(elem.text.strip())
+                            total += len(elem.text) + 1
+                            if total >= max_chars:
+                                return "\n".join(chunks)
+    return "\n".join(chunks)
 
 
 def _extract_hwp(path: Path, max_chars: int) -> str:

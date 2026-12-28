@@ -137,7 +137,7 @@ python -X utf8 test_organizer.py
 ```bash
 python -X utf8 benchmark_classification.py --mode embedding
 python -X utf8 benchmark_classification.py --mode lite --dataset datasets/confusion_eval.json
-python -X utf8 benchmark_classification.py --mode all --dataset my_samples.json
+python -X utf8 benchmark_classification.py --mode embedding --sweep --dataset tune_samples.json --eval-dataset eval_samples.json
 ```
 
 

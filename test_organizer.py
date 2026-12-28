@@ -1163,12 +1163,48 @@ def run_tests() -> None:
         assert clf_lite.classify(docx_title).category == "확인필요", "DOCX 첫 줄 체크리스트는 보류되어야 함"
         assert clf_lite.classify(docx_body).category == "업무/견적_계약", "DOCX 4번째 줄 체크리스트는 제목으로 보류되면 안 됨"
 
-    # 벤치마크 지표 분리 회귀 테스트: 추천 전용 건수는 auto_moved에 포함되지 않고 auto_moved==0이면 정밀도 '—'
+        # HWPX 문단(<p>) 단위 줄 경계 보존 회귀 테스트
+        def _write_hwpx_lines(p: Path, lines_in: list[str]) -> None:
+            body_xml = "".join(f"<p><t>{ln}</t></p>" for ln in lines_in)
+            xml = f'<?xml version="1.0" encoding="UTF-8"?><sec>{body_xml}</sec>'
+            with zipfile.ZipFile(p, "w") as zf:
+                zf.writestr("Contents/section0.xml", xml.encode("utf-8"))
+
+        hwpx_title = tb_dir / "doc_title.hwpx"
+        _write_hwpx_lines(hwpx_title, title_lines)
+        hwpx_body = tb_dir / "doc_body.hwpx"
+        _write_hwpx_lines(hwpx_body, body_lines)
+
+        assert clf_lite.classify(hwpx_title).category == "확인필요", "HWPX 첫 문단 체크리스트는 보류되어야 함"
+        assert clf_lite.classify(hwpx_body).category == "업무/견적_계약", "HWPX 4번째 문단 체크리스트는 제목으로 보류되면 안 됨"
+
+    # 벤치마크 지표 분리 + 다중 예문 max-pool + --sweep (튜닝/평가 표본 분리) 회귀 테스트
     doc_cats = [c["name"] for c in base_cfg["categories"] if not c.get("extensions")]
     fin_idx = doc_cats.index("일상/금융_영수증")
-    proto_vecs = [[1.0 if j == i else 0.0 for j in range(len(doc_cats))] for i in range(len(doc_cats))]
-    doc_vec = [0.0] * len(doc_cats)
-    doc_vec[fin_idx] = 1.0
+    trv_idx = doc_cats.index("일상/여행_예약")
+
+    def _proto_vec_for_text(text_item: str) -> list[float]:
+        for idx, cname in enumerate(doc_cats):
+            if text_item.startswith(f"폴더: {cname}"):
+                return [1.0 if j == idx else 0.0 for j in range(len(doc_cats))]
+        return [0.0] * len(doc_cats)
+
+    def _doc_vec_for_text(text_item: str) -> list[float]:
+        v = [0.0] * len(doc_cats)
+        if "카카오페이" in text_item:
+            v[fin_idx] = 0.85
+            v[trv_idx] = 0.15
+        elif "제주도" in text_item:
+            v[trv_idx] = 0.70
+            v[fin_idx] = 0.30
+        else:
+            # 일상 메모(보류 정답): 점수 낮고 1·2위 차이 작음 -> 높은 임곗값에서는 보류되어야 함
+            v[fin_idx] = 0.42
+            v[trv_idx] = 0.39
+            for k in range(len(doc_cats)):
+                if k not in (fin_idx, trv_idx):
+                    v[k] = 0.35
+        return v
 
     def _fake_bench_embed(self_sess, method, url, **kwargs):
         resp = MagicMock()
@@ -1178,7 +1214,11 @@ def run_tests() -> None:
             resp.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
         else:
             inp = kwargs["json"]["input"]
-            resp.json.return_value = {"embeddings": proto_vecs if len(inp) == len(doc_cats) else [doc_vec]}
+            if len(inp) > 1:
+                assert len(inp) > len(doc_cats), "다중 대표 예문이 개별 벡터로 임베딩되어야 함"
+                resp.json.return_value = {"embeddings": [_proto_vec_for_text(t) for t in inp]}
+            else:
+                resp.json.return_value = {"embeddings": [_doc_vec_for_text(inp[0])]}
         return resp
 
     rec_only_case = [
@@ -1200,7 +1240,42 @@ def run_tests() -> None:
     assert bench_emb["recommend_precision_pct"] == 100.0
     md_report = benchmark_classification.format_markdown_report([bench_emb])
     assert "— (0/0)" in md_report, f"0건 자동 이동 정밀도는 '— (0/0)'으로 표시되어야 함: {md_report}"
-    print("[줄 경계(제목 vs 본문) + 추천/자동이동 지표 분리 테스트 통과]")
+
+    # --sweep: 튜닝 표본과 별도 Holdout 평가 표본 분리 검증
+    tune_cases = [
+        benchmark_classification.BenchmarkCase(
+            "T1", "kakaopay_1.txt", "txt", "카카오페이 결제완료 15,000원", "일상/금융_영수증", "tune"
+        ),
+        benchmark_classification.BenchmarkCase(
+            "T2", "memo_1.txt", "txt", "오늘 저녁 장보기 목록", "확인필요", "tune"
+        ),
+    ]
+    eval_cases = [
+        benchmark_classification.BenchmarkCase(
+            "E1", "jeju_1.txt", "txt", "제주도 서귀포 2박 3일 가족 나들이", "일상/여행_예약", "eval"
+        ),
+        benchmark_classification.BenchmarkCase(
+            "E2", "memo_2.txt", "txt", "주말 독서 메모", "확인필요", "eval"
+        ),
+    ]
+    with patch("organizer.requests.Session.request", autospec=True, side_effect=_fake_bench_embed):
+        sweep_res = benchmark_classification.sweep_embedding_thresholds(
+            base_cfg,
+            tune_cases=tune_cases,
+            eval_cases=eval_cases,
+            min_scores=(0.40, 0.50, 0.55),
+            min_margins=(0.02, 0.05),
+        )
+    assert sweep_res["available"] is True
+    assert sweep_res["selected"]["misrouted"] == 0
+    assert sweep_res["selected"]["correct"] == 1
+    assert sweep_res["eval_selected"] is not None
+    assert sweep_res["eval_selected"]["correct"] == 1
+    assert sweep_res["eval_selected"]["misrouted"] == 0
+    assert sweep_res["eval_selected"]["deferred"] == 1
+    sweep_md = benchmark_classification.format_sweep_report(sweep_res)
+    assert "최종 평가 표본 검증" in sweep_md and "정추천" in sweep_md and "오추천" in sweep_md
+    print("[줄 경계(TXT/DOCX/HWPX) + 다중 예문 max-pool + --sweep 튜닝/평가 분리 테스트 통과]")
 
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
 
@@ -1301,8 +1376,15 @@ def test_embedding_recommender_and_local_guard(base_cfg: dict) -> None:
                     resp.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
                 else:
                     inp = kwargs["json"]["input"]
-                    if len(inp) == len(doc_cats):
-                        resp.json.return_value = {"embeddings": proto_vecs}
+                    if len(inp) > 1:
+                        vecs = []
+                        for item in inp:
+                            matched_idx = next(
+                                (i for i, c in enumerate(doc_cats) if item.startswith(f"폴더: {c}")),
+                                0,
+                            )
+                            vecs.append(make_unit_vec(matched_idx, len(doc_cats)))
+                        resp.json.return_value = {"embeddings": vecs}
                     else:
                         resp.json.return_value = {"embeddings": [doc_vec]}
                 return resp

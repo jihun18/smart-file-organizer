@@ -139,6 +139,7 @@ class ClassificationResult:
     reason: str
     extracted_text: str = ""
     recommended_category: str | None = None
+    embedding_top_category: str | None = None
     embedding_score: float | None = None
     embedding_margin: float | None = None
 
@@ -703,30 +704,32 @@ class HybridClassifier:
             self._log(f"[경고] Ollama 임베딩 호출 실패 ({exc}) -> 확인필요로 보류")
             return None
 
-    def _ensure_category_embeddings(self) -> list[tuple[str, list[float]]] | None:
+    def _ensure_category_embeddings(self) -> list[tuple[str, list[list[float]]]] | None:
         if self._category_embeddings is not None:
             return self._category_embeddings
         doc_cats = [c for c in self.categories if not c.get("extensions")]
         if not doc_cats:
             return None
         proto_texts: list[str] = []
-        cat_names: list[str] = []
+        cat_slices: list[tuple[str, int, int]] = []
         for cat in doc_cats:
             name = str(cat["name"])
             desc = str(cat.get("description", "")).strip()
             examples = [str(e).strip() for e in cat.get("examples", []) if str(e).strip()]
-            parts = [f"폴더: {name}"]
-            if desc:
-                parts.append(f"설명: {desc}")
+            start = len(proto_texts)
             if examples:
-                parts.append("예시: " + " / ".join(examples))
-            proto_texts.append("\n".join(parts))
-            cat_names.append(name)
+                for ex in examples:
+                    proto_texts.append(f"폴더: {name}\n대표 문서: {ex}")
+            if desc or not examples:
+                proto_texts.append(f"폴더: {name}\n설명: {desc}" if desc else f"폴더: {name}")
+            cat_slices.append((name, start, len(proto_texts)))
 
         vectors = self._embed_texts(proto_texts)
         if vectors is None:
             return None
-        self._category_embeddings = list(zip(cat_names, vectors))
+        self._category_embeddings = [
+            (name, vectors[start:end]) for name, start, end in cat_slices
+        ]
         return self._category_embeddings
 
     def _classify_with_embedding(self, path: Path, text: str) -> ClassificationResult | None:
@@ -740,10 +743,14 @@ class HybridClassifier:
             return None
         doc_vec = doc_vecs[0]
 
+        # 카테고리별 다중 대표 예문 중 최고 유사도(max-pool)를 해당 카테고리 점수로 사용
         scores = [
-            (_cosine_similarity(doc_vec, proto_vec), cat_name)
-            for cat_name, proto_vec in prototypes
+            (max(_cosine_similarity(doc_vec, pv) for pv in proto_vecs), cat_name)
+            for cat_name, proto_vecs in prototypes
+            if proto_vecs
         ]
+        if not scores:
+            return None
         scores.sort(key=lambda x: x[0], reverse=True)
         best_score, best_cat = scores[0]
         second_score = scores[1][0] if len(scores) > 1 else 0.0
@@ -765,6 +772,7 @@ class HybridClassifier:
                 ),
                 extracted_text=text,
                 recommended_category=None,
+                embedding_top_category=best_cat,
                 embedding_score=round(best_score, 4),
                 embedding_margin=round(margin, 4),
             )
@@ -780,6 +788,7 @@ class HybridClassifier:
                 ),
                 extracted_text=text,
                 recommended_category=best_cat,
+                embedding_top_category=best_cat,
                 embedding_score=round(best_score, 4),
                 embedding_margin=round(margin, 4),
             )
@@ -791,6 +800,7 @@ class HybridClassifier:
             reason=f"임베딩({model}, 유사도 {best_score:.2f}, 차이 +{margin:.2f})",
             extracted_text=text,
             recommended_category=best_cat,
+            embedding_top_category=best_cat,
             embedding_score=round(best_score, 4),
             embedding_margin=round(margin, 4),
         )
