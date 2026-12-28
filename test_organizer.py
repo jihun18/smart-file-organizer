@@ -178,8 +178,9 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = {"response": bad_payload}
-            with patch("organizer.requests.post", return_value=mock_resp):
+            with patch("organizer.requests.Session.request", return_value=mock_resp) as mock_req:
                 res = classifier_ai.classify(memo)
+            assert mock_req.call_count == 1, "모의 Session.request가 실제로 호출되어야 함"
             assert res.category == cfg["unsorted_folder"]
 
         # 크래시 복구 시나리오 A (pending 기록 직후, 이동 전 강제 종료)
