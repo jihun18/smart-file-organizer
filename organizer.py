@@ -104,9 +104,24 @@ class HybridClassifier:
             return self._ollama_available
         self._ollama_checked = True
         base_url = self.ollama_cfg.get("url", "http://localhost:11434").rstrip("/")
+        target_model = str(self.ollama_cfg.get("model", "qwen2.5:3b")).strip()
         try:
             resp = requests.get(f"{base_url}/api/tags", timeout=2)
-            self._ollama_available = resp.status_code == 200
+            if resp.status_code != 200:
+                self._ollama_available = False
+                return False
+            models = [m.get("name", "") for m in resp.json().get("models", [])]
+            if not models:
+                print("[안내] Ollama는 켜져 있지만 설치된 모델이 없습니다. (예: ollama pull qwen2.5:3b)")
+                self._ollama_available = False
+                return False
+            # 설정된 모델이 없으면 설치된 첫 번째 모델로 자동 폴백 안내
+            if target_model not in models and f"{target_model}:latest" not in models:
+                print(
+                    f"[안내] 설정된 모델({target_model})이 없어 설치된 모델({models[0]})을 대신 사용합니다."
+                )
+                self.ollama_cfg["model"] = models[0]
+            self._ollama_available = True
         except requests.RequestException:
             self._ollama_available = False
         return self._ollama_available
@@ -178,8 +193,9 @@ class HybridClassifier:
     def _classify_with_ollama(self, path: Path, text: str) -> ClassificationResult | None:
         base_url = self.ollama_cfg.get("url", "http://localhost:11434").rstrip("/")
         model = self.ollama_cfg.get("model", "qwen2.5:3b")
-        timeout = int(self.ollama_cfg.get("timeout_seconds", 20))
+        timeout = int(self.ollama_cfg.get("timeout_seconds", 60))
         suggest_name = bool(self.ollama_cfg.get("suggest_filename", True))
+        min_confidence = float(self.ollama_cfg.get("min_confidence", 0.7))
 
         doc_categories = [
             f"- {c['name']}: {c.get('description', '')}"
@@ -189,15 +205,20 @@ class HybridClassifier:
         allowed_names = {c["name"] for c in self.categories if not c.get("extensions")}
         allowed_names.add(self.unsorted_folder)
 
-        snippet = text[:900] if text else "(본문 추출 불가 - 파일명만 참고)"
+        snippet = text[:1200] if text else "(본문 추출 불가 - 스캔 PDF이거나 이미지 문서일 수 있음)"
         prompt = (
-            "너는 한국어 파일 자동 정리 비서다. 아래 파일의 원래 이름과 본문 일부를 보고 "
-            "가장 알맞은 카테고리 1개를 골라 JSON으로만 답해라.\n\n"
-            f"선택 가능한 카테고리 목록:\n" + "\n".join(doc_categories) + f"\n- {self.unsorted_folder}: 분류가 애매한 경우\n\n"
+            "너는 신중한 한국어 파일 자동 정리 비서다. 아래 파일명과 본문을 보고 가장 정확한 카테고리 1개를 골라 JSON으로만 답해라.\n"
+            "중요 규칙:\n"
+            "1. 카테고리 설명과 실제로 정확히 일치할 때만 해당 카테고리를 골라라.\n"
+            f"2. 억지로 끼워 맞추지 말고, 애매하거나 맞는 카테고리가 없으면 반드시 '{self.unsorted_folder}'를 선택해라.\n"
+            "3. 본문에서 근거를 찾을 수 없으면 추측하지 말고 confidence를 0.5 이하로 낮춰라.\n\n"
+            f"선택 가능한 카테고리 목록:\n"
+            + "\n".join(doc_categories)
+            + f"\n- {self.unsorted_folder}: 위 카테고리에 정확히 해당하지 않거나 애매한 경우\n\n"
             f"원래 파일명: {path.name}\n"
             f"본문 일부:\n{snippet}\n\n"
             "반드시 아래 JSON 형식으로만 응답해라:\n"
-            '{"category": "카테고리명", "suggested_name": "확장자 제외한 깔끔한 한국어 파일명(20자 이내, 공백은 _)", "reason": "한 줄 이유"}'
+            '{"category": "카테고리명", "confidence": 0.0, "suggested_name": "확장자 제외한 깔끔한 한국어 파일명(20자 이내, 공백은 _)", "reason": "본문 근거 한 줄 요약"}'
         )
 
         try:
@@ -215,18 +236,23 @@ class HybridClassifier:
             resp.raise_for_status()
             payload = resp.json()
             data = json.loads(payload.get("response", "{}"))
-        except Exception:
+        except Exception as exc:
+            print(f"[경고] Ollama 호출 실패 ({exc}) -> 확인필요로 이동")
             return None
 
         category = str(data.get("category", "")).strip()
-        if category not in allowed_names:
+        try:
+            confidence = float(data.get("confidence", 0.8))
+        except (TypeError, ValueError):
+            confidence = 0.0
+
+        if category not in allowed_names or confidence < min_confidence:
             category = self.unsorted_folder
 
         suggested_stem: str | None = None
         if suggest_name and category != self.unsorted_folder:
             raw_name = str(data.get("suggested_name", "")).strip()
             if raw_name:
-                # 확장자가 섞여 들어온 경우 제거
                 raw_name = Path(raw_name).stem if "." in raw_name else raw_name
                 suggested_stem = sanitize_filename_stem(raw_name, max_len=40)
 
@@ -235,7 +261,7 @@ class HybridClassifier:
             category=category,
             suggested_stem=suggested_stem,
             method="ollama",
-            reason=f"Ollama({model}): {reason}",
+            reason=f"Ollama({model}, 확신도 {confidence:.2f}): {reason}",
         )
 
 
