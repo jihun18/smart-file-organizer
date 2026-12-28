@@ -231,6 +231,93 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         crash_src_b.write_text("BRAND NEW DOWNLOAD CONTENT WITH DIFFERENT SIZE", encoding="utf-8")
         assert not organizer.is_undo_suppressed(crash_hist, crash_src_b)
 
+        # P0 동시성 회귀 테스트 1: 별도 프로세스 --undo가 진행 중인 pending 이동 이력을 지우지 않는지 검증
+        import subprocess
+        import sys
+        import time as _time
+        import yaml as _yaml
+
+        cp_dir = tmp_path / "cross_proc"
+        cp_watch = cp_dir / "Downloads"
+        cp_target = cp_dir / "Sorted"
+        cp_watch.mkdir(parents=True)
+        cp_cfg = dict(base_cfg)
+        cp_cfg["watch_dir"] = str(cp_watch)
+        cp_cfg["target_root"] = str(cp_target)
+        cp_cfg_path = cp_dir / "config.yaml"
+        cp_cfg_path.write_text(_yaml.safe_dump(cp_cfg, allow_unicode=True), encoding="utf-8")
+        cp_hist = cp_dir / organizer.HISTORY_FILENAME
+        cp_log = cp_dir / organizer.LOG_FILENAME
+
+        in_flight_file = cp_watch / "견적서_동시성.txt"
+        in_flight_file.write_text("IN_FLIGHT_DATA", encoding="utf-8")
+        cp_classifier = organizer.HybridClassifier(cp_cfg, force_no_ai=True, log_path=cp_log)
+
+        orig_safe_move = organizer._safe_move_no_overwrite
+        undo_proc_holder: list[subprocess.Popen] = []
+
+        def delayed_move_hook(src_f, dst_f, **kwargs):
+            # pending 이력 기록 직후, 실제 이동 직전에 별도 프로세스로 --undo 실행
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-X",
+                    "utf8",
+                    str(Path(__file__).parent / "organizer.py"),
+                    "--config",
+                    str(cp_cfg_path),
+                    "--undo",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            undo_proc_holder.append(proc)
+            _time.sleep(0.5)  # 별도 프로세스가 잠금을 기다리도록 충분히 지연
+            return orig_safe_move(src_f, dst_f, **kwargs)
+
+        with patch("organizer._safe_move_no_overwrite", side_effect=delayed_move_hook):
+            rec = organizer.process_file(
+                src=in_flight_file,
+                cfg=cp_cfg,
+                classifier=cp_classifier,
+                history_path=cp_hist,
+                batch_id="b-inflight",
+                dry_run=False,
+                log_path=cp_log,
+            )
+        assert rec is not None
+        assert len(undo_proc_holder) == 1
+        out, err = undo_proc_holder[0].communicate(timeout=15)
+        assert undo_proc_holder[0].returncode == 0, f"별도 Undo 프로세스 실패: {err.decode('utf-8', 'ignore')}"
+        # 잠금으로 직렬화되었으므로: 이동 완료 -> 이력 확정 -> 대기하던 Undo가 안전하게 원위치 복구 (고아 파일 0개)
+        assert in_flight_file.exists(), "직렬화된 별도 Undo가 이동 완료된 파일을 복구해야 함"
+        assert in_flight_file.read_text(encoding="utf-8") == "IN_FLIGHT_DATA"
+        assert not Path(rec["dst"]).exists()
+
+        # P0 동시성 회귀 테스트 2 (TOCTOU): 복구 경로 확인 직후, 이동 직전에 같은 이름의 새 파일이 생겨도 덮어쓰기 차단
+        toctou_src = cp_watch / "견적서_레이스.txt"
+        toctou_src.write_text("OLD_ARCHIVED_DATA", encoding="utf-8")
+        organizer.run_once(cp_cfg, cp_classifier, cp_hist, dry_run=False, log_path=cp_log)
+        assert not toctou_src.exists()
+
+        orig_os_link = organizer.os.link
+        injected = {"done": False}
+
+        def race_inject_link(src_str, dst_str):
+            # 첫 번째 시도(원래 경로) 직전에 새 파일이 끼어드는 TOCTOU 경합 시뮬레이션
+            if not injected["done"] and Path(dst_str).name == "견적서_레이스.txt":
+                injected["done"] = True
+                Path(dst_str).write_text("BRAND_NEW_USER_FILE", encoding="utf-8")
+            return orig_os_link(src_str, dst_str)
+
+        with patch("organizer.os.link", side_effect=race_inject_link):
+            organizer.run_undo(cp_hist, undo_all=False, log_path=cp_log)
+
+        assert toctou_src.read_text(encoding="utf-8") == "BRAND_NEW_USER_FILE", "새 파일이 덮어씌워지면 안 됨"
+        restored_race = cp_watch / "견적서_레이스_복구.txt"
+        assert restored_race.exists(), "충돌 시 _복구 경로로 재시도해 예전 파일도 보존해야 함"
+        assert restored_race.read_text(encoding="utf-8") == "OLD_ARCHIVED_DATA"
+
 
 def _find_korean_font() -> str | None:
     candidates = [

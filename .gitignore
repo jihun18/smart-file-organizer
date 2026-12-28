@@ -4,5 +4,6 @@ __pycache__/
 history.jsonl
 organizer.log
 .undo_ignore.json
+.organizer.lock
 .DS_Store
 Thumbs.db

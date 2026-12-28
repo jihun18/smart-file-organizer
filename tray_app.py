@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, ImageDraw
-import pystray
 from watchdog.observers import Observer
 
 from organizer import (
@@ -57,10 +58,9 @@ def _open_path_in_os(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
-import argparse
-
-
 def main() -> int:
+    import pystray
+
     parser = argparse.ArgumentParser(description="다운로드 폴더 자동 정리 비서 (시스템 트레이)")
     parser.add_argument("--no-ai", action="store_true", help="Ollama 로컬 AI 없이 규칙 기반으로만 가볍게 실행")
     args = parser.parse_args()
@@ -93,11 +93,11 @@ def main() -> int:
 
     log_message(f"[트레이 시작] 감시: {watch_dir} | AI: {ai_label}", log_path)
 
-    def get_status_text(_item) -> str:
+    def get_status_text(_item: Any) -> str:
         state = "일시정지됨" if handler.paused else f"감시 중 ({ai_label})"
         return f"상태: {state}"
 
-    def toggle_pause(icon: pystray.Icon, _item) -> None:
+    def toggle_pause(icon: Any, _item: Any) -> None:
         handler.paused = not handler.paused
         icon.icon = _create_tray_icon(active=not handler.paused)
         icon.title = (

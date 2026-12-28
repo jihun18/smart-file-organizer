@@ -25,18 +25,100 @@ from extractors import DOCUMENT_EXTENSIONS, extract_text
 from ledger import append_receipt_csv, parse_receipt_info, remove_receipt_csv_entry
 from ocr import IMAGE_EXTENSIONS
 
+import contextlib
 import os
+from collections.abc import Callable, Iterator
 
 HISTORY_FILENAME = "history.jsonl"
 LOG_FILENAME = "organizer.log"
+LOCK_FILENAME = ".organizer.lock"
 UNDO_IGNORE_FILENAME = ".undo_ignore.json"
 UNDO_SUPPRESS_TTL_SECONDS = 86400.0  # 24시간 (동일 파일 mtime_ns+size 기준 유지)
 
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 DATE_PREFIX_RE = re.compile(r"^\d{4}[-_]\d{2}[-_]\d{2}_")
 
-# 감시·일괄정리·되돌리기 작업을 직렬화해 이력 파일 및 파일 이동 충돌 방지
+# 같은 프로세스 스레드 직렬화 + 별도 프로세스 간 파일 잠금(.organizer.lock)
 OPERATION_LOCK = threading.RLock()
+_THREAD_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def _acquire_state_lock(history_path: Path, timeout: float = 30.0) -> Iterator[None]:
+    """같은 프로세스 스레드 및 별도 프로세스(트레이 vs .bat Undo) 간 이력·이동을 직렬화합니다."""
+    with OPERATION_LOCK:
+        depths: dict[str, int] = getattr(_THREAD_LOCK_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _THREAD_LOCK_STATE.depths = depths
+
+        lock_path = (history_path.parent / LOCK_FILENAME).resolve()
+        lock_key = str(lock_path)
+        if depths.get(lock_key, 0) > 0:
+            depths[lock_key] += 1
+            try:
+                yield
+            finally:
+                depths[lock_key] -= 1
+            return
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+b")
+        locked = False
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+
+            deadline = time.monotonic() + timeout
+            if os.name == "nt":
+                import msvcrt
+
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"잠금 파일 획득 시간 초과: {lock_path}")
+                        time.sleep(0.05)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"잠금 파일 획득 시간 초과: {lock_path}")
+                        time.sleep(0.05)
+
+            depths[lock_key] = 1
+            try:
+                yield
+            finally:
+                depths[lock_key] = 0
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
 
 # 파일명 끝의 군더더기 패턴 (- 복사본, - 복사본 (2), (1), - Copy 등)
 CLUTTER_PATTERNS = [
@@ -537,31 +619,113 @@ def _read_history_entries(history_path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def _update_history_status(history_path: Path, op_id: str, new_status: str | None) -> None:
+def _update_history_status(
+    history_path: Path,
+    op_id: str,
+    new_status: str | None,
+    fallback_record: dict[str, Any] | None = None,
+    updated_dst: str | None = None,
+) -> None:
     """op_id에 해당하는 이력 상태를 갱신하거나(new_status='committed'), None이면 제거합니다."""
-    if not history_path.exists():
-        return
     try:
         entries = _read_history_entries(history_path)
         changed = False
+        found = False
         new_entries: list[dict[str, Any]] = []
         for rec in entries:
             if rec.get("op_id") == op_id:
+                found = True
                 changed = True
                 if new_status is not None:
                     rec["status"] = new_status
+                    if updated_dst is not None:
+                        rec["dst"] = updated_dst
                     new_entries.append(rec)
             else:
                 new_entries.append(rec)
+        if not found and new_status is not None and fallback_record is not None:
+            rec_copy = dict(fallback_record)
+            rec_copy["status"] = new_status
+            if updated_dst is not None:
+                rec_copy["dst"] = updated_dst
+            new_entries.append(rec_copy)
+            changed = True
         if changed:
             _write_history_entries(history_path, new_entries)
     except Exception:
         pass
 
 
+def _iter_conflict_candidates(desired: Path, conflict_suffix: str) -> Iterator[tuple[Path, bool]]:
+    """첫 번째는 desired, 충돌 시 conflict_suffix(_복구 또는 _2)가 붙은 후보 경로를 순차 생성합니다."""
+    yield desired, False
+    stem = desired.stem
+    suffix = desired.suffix
+    if conflict_suffix:
+        yield desired.parent / f"{stem}{conflict_suffix}{suffix}", True
+        counter = 2
+        while True:
+            yield desired.parent / f"{stem}{conflict_suffix}_{counter}{suffix}", True
+            counter += 1
+    else:
+        counter = 2
+        while True:
+            yield desired.parent / f"{stem}_{counter}{suffix}", True
+            counter += 1
+
+
+def _safe_move_no_overwrite(
+    src_file: Path,
+    desired_dst: Path,
+    conflict_suffix: str = "",
+    before_claim: Callable[[Path], None] | None = None,
+) -> tuple[Path, bool]:
+    """OS 수준 원자적 생성(os.link / O_CREAT|O_EXCL)으로 기존 파일을 절대 덮어쓰지 않고 이동합니다."""
+    desired_dst.parent.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+
+    for candidate, had_conflict in _iter_conflict_candidates(desired_dst, conflict_suffix):
+        if before_claim is not None:
+            before_claim(candidate)
+
+        # 1) 동일 볼륨: os.link는 커널 수준에서 원자적이며 대상 존재 시 항상 FileExistsError 발생 (덮어쓰기 불가)
+        try:
+            os.link(str(src_file), str(candidate))
+            src_file.unlink()
+            return candidate, had_conflict
+        except FileExistsError:
+            continue
+        except OSError:
+            # 2) 서로 다른 드라이브/파일시스템: O_CREAT|O_EXCL로 대상 경로를 원자적으로 선점 후 복사
+            try:
+                fd = os.open(str(candidate), open_flags, 0o644)
+            except FileExistsError:
+                continue
+
+            try:
+                with os.fdopen(fd, "wb") as dst_f, src_file.open("rb") as src_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
+                try:
+                    shutil.copystat(str(src_file), str(candidate))
+                except OSError:
+                    pass
+                src_file.unlink()
+                return candidate, had_conflict
+            except Exception:
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+                raise
+
+    raise OSError(f"충돌 없는 이동 경로를 찾을 수 없습니다: {desired_dst}")
+
+
 def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
-    """강제 종료로 남은 'pending' 이력을 실제 디스크 상태와 대조해 정리합니다."""
-    with OPERATION_LOCK:
+    """강제 종료로 남은 'pending' 이력을 프로세스 간 잠금 하에 실제 디스크 상태와 대조해 정리합니다."""
+    with _acquire_state_lock(history_path):
         if not history_path.exists():
             return 0
         entries = _read_history_entries(history_path)
@@ -575,17 +739,14 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                 src = Path(rec.get("src", ""))
                 dst = Path(rec.get("dst", ""))
                 if dst.exists():
-                    # 이동 직후 커밋 전에 종료된 경우 -> 정상 커밋으로 승격해 Undo 가능 유지
                     rec["status"] = "committed"
                     reconciled.append(rec)
                     fixed += 1
                     log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
                 elif src.exists():
-                    # 이동 전에 종료된 경우 -> 미이동 잔여 기록 제거
                     fixed += 1
                     log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
                 else:
-                    # 양쪽 모두 없으면 잔여 pending 기록 제거
                     fixed += 1
             else:
                 reconciled.append(rec)
@@ -620,7 +781,7 @@ def process_file(
         if not wait_until_settled(src, float(cfg.get("settle_seconds", 2.5))):
             return None
 
-    with OPERATION_LOCK:
+    with _acquire_state_lock(history_path):
         if not src.exists():
             return None
 
@@ -675,29 +836,37 @@ def process_file(
             )
             return None
 
-        # 2) 실제 이동 수행 (실패 시 pending 이력 제거)
+        # 2) 덮어쓰기 불가능한 원자적 이동 수행 (실패 시 pending 이력 제거)
         try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
+            actual_dst, _ = _safe_move_no_overwrite(src, dst, conflict_suffix="")
         except OSError as exc:
             _update_history_status(history_path, op_id, None)
             log_message(f"[이동실패] {src.name} 이동 중 오류 발생: {exc}", log_path)
             return None
 
-        # 3) 이동 완료 후 이력을 committed로 확정
-        _update_history_status(history_path, op_id, "committed")
+        # 3) 이동 완료 후 이력을 committed로 확정 (실제 최종 경로 반영)
+        actual_dst_str = str(actual_dst.resolve())
+        record["dst"] = actual_dst_str
         record["status"] = "committed"
+        _update_history_status(
+            history_path,
+            op_id,
+            "committed",
+            fallback_record=record,
+            updated_dst=actual_dst_str,
+        )
 
         # 4) 이동 및 이력 확정 후에만 이동완료 로그 출력
+        rel_actual = actual_dst.relative_to(target_root)
         log_message(
-            f"[이동완료] {src.name}  -->  {rel_dst}  ({result.method}: {result.reason})",
+            f"[이동완료] {src.name}  -->  {rel_actual}  ({result.method}: {result.reason})",
             log_path,
         )
 
         # 5) 영수증·명세서 가계부 CSV 자동 기록
         if will_record_ledger:
-            entry = parse_receipt_info(result.extracted_text, dst)
-            if append_receipt_csv(csv_path, entry, result.category, dst):
+            entry = parse_receipt_info(result.extracted_text, actual_dst)
+            if append_receipt_csv(csv_path, entry, result.category, actual_dst):
                 amt_msg = f"{entry.amount:,}원" if entry.amount is not None else "금액 미감지"
                 log_message(
                     f"[가계부기록] {csv_name} 추가 ({entry.tx_date} / {amt_msg} / {entry.label})",
@@ -843,7 +1012,7 @@ def _build_safe_restore_path(src: Path) -> tuple[Path, bool]:
 
 
 def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None = None) -> int:
-    with OPERATION_LOCK:
+    with _acquire_state_lock(history_path):
         if not history_path.exists():
             log_message("되돌릴 이동 기록이 없습니다.", log_path)
             return 0
@@ -868,11 +1037,15 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
             src = Path(entry["src"])
             dst = Path(entry["dst"])
             if dst.exists():
-                src.parent.mkdir(parents=True, exist_ok=True)
-                restore_target, had_conflict = _build_safe_restore_path(src)
-                # 이동 전후로 파일 지문(mtime_ns, size)을 억제 목록에 기록해 지연 이벤트도 차단
-                mark_undo_suppressed(history_path, restore_target, fingerprint_source=dst)
-                shutil.move(str(dst), str(restore_target))
+                # 이동 시점에 OS 원자적 충돌 검사로 덮어쓰기 차단 + 이동 전후 지문 억제 등록
+                restore_target, had_conflict = _safe_move_no_overwrite(
+                    dst,
+                    src,
+                    conflict_suffix="_복구",
+                    before_claim=lambda cand, _d=dst: mark_undo_suppressed(
+                        history_path, cand, fingerprint_source=_d
+                    ),
+                )
                 mark_undo_suppressed(history_path, restore_target, fingerprint_source=restore_target)
                 if had_conflict:
                     log_message(
