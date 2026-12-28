@@ -796,6 +796,59 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         assert not list(uc_dst.parent.glob(".sfo_claim_*.tmp"))
         assert organizer._read_history_entries(uc_hist) == []
 
+        # 크래시 회귀 테스트 13: Undo 중 디스크 공간 부족(ENOSPC) + 임시 파일 반환 실패 -> undoing/경로 보존 후 재시도 성공
+        en_dir = tmp_path / "undo_enospc_return_fail"
+        en_watch = en_dir / "Downloads"
+        en_target = en_dir / "Sorted"
+        en_watch.mkdir(parents=True)
+        en_cfg = dict(base_cfg)
+        en_cfg["watch_dir"] = str(en_watch)
+        en_cfg["target_root"] = str(en_target)
+        en_hist = en_dir / organizer.HISTORY_FILENAME
+        en_log = en_dir / organizer.LOG_FILENAME
+        en_clf = organizer.HybridClassifier(en_cfg, force_no_ai=True, log_path=en_log)
+
+        en_src = en_watch / "견적서_공간부족.txt"
+        en_src.write_text("MUST_RECOVER_AFTER_ENOSPC", encoding="utf-8")
+        en_rec = organizer.process_file(
+            en_src, en_cfg, en_clf, en_hist, "b-en", dry_run=False, log_path=en_log
+        )
+        assert en_rec is not None
+        en_dst = Path(en_rec["dst"])
+
+        import errno as _errno
+
+        def fail_link_enospc(s_str, d_str):
+            raise OSError(_errno.EXDEV, "Simulated cross-device")
+
+        def fail_stage_enospc(src_f, dest_dir, expected_sha256=None):
+            raise OSError(_errno.ENOSPC, "No space left on device")
+
+        def fail_return_claimed(claimed_tmp, original_path):
+            # 임시 파일을 원래 정리 위치로 돌려놓는 작업도 실패한 상황 시뮬레이션
+            return None
+
+        with (
+            patch("organizer.os.link", side_effect=fail_link_enospc),
+            patch("organizer._stage_copy_to_temp", side_effect=fail_stage_enospc),
+            patch("organizer._return_claimed_file", side_effect=fail_return_claimed),
+        ):
+            organizer.run_undo(en_hist, undo_all=False, log_path=en_log)
+
+        # 임시 파일이 남아 있으므로 undoing + undo_claim_path가 이력에 그대로 보존되어야 함
+        leftover_claims = list(en_dst.parent.glob(".sfo_claim_*.tmp"))
+        assert len(leftover_claims) == 1
+        en_entries = organizer._read_history_entries(en_hist)
+        assert len(en_entries) == 1
+        assert en_entries[0]["status"] == "undoing"
+        assert en_entries[0]["undo_claim_path"] == str(leftover_claims[0].resolve())
+
+        # 공간 부족/반환 오류 해소 후 다시 Undo 실행 시 원본이 정상 복구되어야 함
+        organizer.run_undo(en_hist, undo_all=False, log_path=en_log)
+        assert en_src.exists() and en_src.read_text(encoding="utf-8") == "MUST_RECOVER_AFTER_ENOSPC"
+        assert not list(en_dst.parent.glob(".sfo_claim_*.tmp"))
+        assert organizer._read_history_entries(en_hist) == []
+
 
 def _find_korean_font() -> str | None:
     candidates = [

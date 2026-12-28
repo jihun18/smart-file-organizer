@@ -1331,7 +1331,10 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
                 except HashMismatchError:
                     review_entry = dict(entry)
                     review_entry["status"] = "needs_review"
-                    review_entry.pop("undo_claim_path", None)
+                    if claim_path is not None and claim_path.exists():
+                        review_entry["undo_claim_path"] = str(claim_path.resolve())
+                    else:
+                        review_entry.pop("undo_claim_path", None)
                     remaining.append(review_entry)
                     log_message(
                         f"[복구보류-해시불일치] 목적지 파일이 원본과 달라 이동을 보류하고 이력을 보존합니다: {dst.name}",
@@ -1340,8 +1343,13 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
                     continue
                 except OSError as exc:
                     keep_entry = dict(entry)
-                    keep_entry["status"] = "committed"
-                    keep_entry.pop("undo_claim_path", None)
+                    if claim_path is not None and claim_path.exists():
+                        # 임시 파일을 원래 정리 위치로 되돌리는 데도 실패한 경우: undoing + 임시 경로를 그대로 보존
+                        keep_entry["status"] = "undoing"
+                        keep_entry["undo_claim_path"] = str(claim_path.resolve())
+                    else:
+                        keep_entry["status"] = "committed"
+                        keep_entry.pop("undo_claim_path", None)
                     remaining.append(keep_entry)
                     log_message(
                         f"[복구실패] {dst.name} 복구 중 오류 발생(이력 보존): {exc}",
