@@ -163,8 +163,14 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         assert "동점" in tie_res.reason
         tie_file.unlink()
 
+        # 기본 config.yaml은 생성형 AI·임베딩 모두 비활성화(opt-in)여야 함
+        assert base_cfg.get("ollama", {}).get("enabled") is False
+        assert base_cfg.get("embedding", {}).get("enabled") is False
+
         # AI 응답 검증: JSON 배열, NaN 확신도, 확신도 누락 모두 안전하게 확인필요 처리
-        classifier_ai = organizer.HybridClassifier(cfg, force_no_ai=False, log_path=log_path)
+        ai_cfg = json.loads(json.dumps(cfg))
+        ai_cfg["ollama"]["enabled"] = True
+        classifier_ai = organizer.HybridClassifier(ai_cfg, force_no_ai=False, log_path=log_path)
         classifier_ai._ollama_checked = True
         classifier_ai._ollama_available = True
         memo = watch_dir / "random_memo.txt"
@@ -1026,7 +1032,9 @@ def run_tests() -> None:
                 return "스타벅스 영수증 2026.12.25 합계: 14,500원"
             return ""
 
-        classifier_ai = organizer.HybridClassifier(cfg, force_no_ai=False, log_path=log_path)
+        cfg_ai = json.loads(json.dumps(cfg))
+        cfg_ai["ollama"]["enabled"] = True
+        classifier_ai = organizer.HybridClassifier(cfg_ai, force_no_ai=False, log_path=log_path)
         classifier_ai._ollama_checked = True
         classifier_ai._ollama_available = True
 

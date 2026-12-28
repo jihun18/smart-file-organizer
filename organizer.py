@@ -700,7 +700,7 @@ class HybridClassifier:
                 method="embedding_recommend",
                 reason=(
                     f"[임베딩추천] 추천: {best_cat} "
-                    f"({model}, 유사도 {best_score:.2f}, 차이 +{margin:.2f}) — 자동 이동 안 함"
+                    f"({model}, 유사도 {best_score:.2f}, 차이 +{margin:.2f}) — 추천 폴더로 이동하지 않고 {self.unsorted_folder}로 보류"
                 ),
                 extracted_text=text,
                 recommended_category=best_cat,

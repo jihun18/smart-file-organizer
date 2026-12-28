@@ -46,9 +46,9 @@ receipt_ledger:
   categories:
     - "일상/금융_영수증"
 
-# 로컬 AI (Ollama) 설정 - 미설치/미실행 상태면 자동으로 규칙 기반 모드로 동작합니다.
+# 로컬 AI (Ollama) 설정 - 기본값은 비활성화(false)이며, 필요 시 true로 켜서 사용합니다.
 ollama:
-  enabled: true
+  enabled: false
   # 사내 문서 외부 전송 차단 가드: true이면 127.0.0.1 / localhost 외 주소 호출을 차단
   local_only: true
   url: "http://127.0.0.1:11434"
@@ -66,7 +66,8 @@ ollama:
 # 규칙 분류에서 확인필요가 나온 문서에만 /api/embed를 호출해 폴더별 대표 예문과 유사도를 비교합니다.
 embedding:
   enabled: false
-  # true이면 자동 이동하지 않고 확인필요에 두며, 로그·미리보기에 추천 폴더와 점수만 기록합니다.
+  # true이면 추천 폴더로는 이동하지 않고 보류 파일은 확인필요(자동정리/확인필요)로 이동하며,
+  # 로그·미리보기에 추천 폴더와 점수만 기록합니다.
   recommend_only: true
   # 사내 문서 외부 전송 차단 가드: true이면 127.0.0.1 / localhost 외 주소 호출을 차단
   local_only: true
