@@ -743,6 +743,40 @@ def _stage_copy_to_temp(
         )
 
 
+def _publish_staged_no_overwrite(staged_tmp: Path, candidate: Path) -> bool:
+    """임시 스테이징 파일을 덮어쓰기 없이 candidate로 공개합니다. 이미 존재하면 False를 반환합니다."""
+    try:
+        os.link(str(staged_tmp), str(candidate))
+        try:
+            staged_tmp.unlink()
+        except OSError:
+            pass
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        # Windows FAT32/exFAT 등 하드링크 미지원 볼륨: Windows의 os.rename은 대상 존재 시 원자적으로 FileExistsError 발생
+        if os.name == "nt":
+            try:
+                os.rename(str(staged_tmp), str(candidate))
+                return True
+            except FileExistsError:
+                return False
+        raise
+
+
+def _return_claimed_file(claimed_tmp: Path, original_path: Path) -> None:
+    """검증 실패 또는 오류 시 선점한 임시 파일을 덮어쓰기 없이 원래 경로(충돌 시 _보존)로 되돌립니다."""
+    if not claimed_tmp.exists():
+        return
+    for cand, _ in _iter_conflict_candidates(original_path, "_보존"):
+        try:
+            if _publish_staged_no_overwrite(claimed_tmp, cand):
+                return
+        except OSError:
+            return
+
+
 def _safe_move_no_overwrite(
     src_file: Path,
     desired_dst: Path,
@@ -750,75 +784,65 @@ def _safe_move_no_overwrite(
     before_claim: Callable[[Path], None] | None = None,
     expected_sha256: str | None = None,
 ) -> tuple[Path, bool]:
-    """OS 수준 원자적 생성과 단일 파일 객체 고정(claim)으로 덮어쓰기와 해시-이동 간 TOCTOU를 모두 차단합니다."""
+    """원본을 먼저 전용 임시 경로로 원자적 선점(os.rename)한 뒤 검증·이동해 공개 경로 삭제와 덮어쓰기를 모두 차단합니다."""
     desired_dst.parent.mkdir(parents=True, exist_ok=True)
     claimed_tmp: Path | None = None
     staged_tmp: Path | None = None
-    move_source = src_file
+    moved_success = False
+
+    # 1) expected_sha256 검증이 필요한 경우, 먼저 os.rename으로 원본을 우리 전용 경로(.sfo_claim_*)로 원자적 분리.
+    #    이 시점 이후로는 공개 경로(src_file)를 절대 unlink하지 않으므로, 새로 들어온 다른 파일을 삭제할 수 없음.
+    if expected_sha256 is not None:
+        claim_path = src_file.parent / f".sfo_claim_{uuid.uuid4().hex[:10]}.tmp"
+        os.rename(str(src_file), str(claim_path))
+        claimed_tmp = claim_path
+
+    move_source = claimed_tmp if claimed_tmp is not None else src_file
 
     try:
-        # expected_sha256이 지정된 경우: 경로가 아니라 '실제 파일 객체'를 먼저 고정(하드링크)해 해시 검증 후 그 객체만 이동
         if expected_sha256 is not None:
-            candidate_claim = src_file.parent / f".sfo_verify_{uuid.uuid4().hex[:10]}.tmp"
-            try:
-                os.link(str(src_file), str(candidate_claim))
-                claimed_tmp = candidate_claim
-                if _sha256_file(claimed_tmp) != expected_sha256:
-                    raise HashMismatchError("고정된 파일 객체의 해시가 기대값과 일치하지 않습니다.")
-                move_source = claimed_tmp
-            except HashMismatchError:
-                raise
-            except OSError:
-                # 하드링크 미지원 파일시스템: 단일 오픈 fd에서 해시 검증과 스테이징 복사를 동시에 수행
-                staged_tmp = _stage_copy_to_temp(
-                    src_file, desired_dst.parent, expected_sha256=expected_sha256
-                )
+            if _sha256_file(move_source) != expected_sha256:
+                raise HashMismatchError("선점한 파일 객체의 해시가 기대값과 일치하지 않습니다.")
 
         for candidate, had_conflict in _iter_conflict_candidates(desired_dst, conflict_suffix):
             if before_claim is not None:
                 before_claim(candidate)
 
-            # 1) 동일 볼륨: 고정된 move_source(검증 완료 객체)에서 candidate로 원자적 링크
+            # 2) 동일 볼륨: os.link로 덮어쓰기 불가능한 원자적 공개
             if staged_tmp is None:
                 try:
                     os.link(str(move_source), str(candidate))
-                    # 원본 경로가 아직 같은 파일 객체를 가리킬 때만 unlink (교체된 새 파일 보호)
-                    if claimed_tmp is None or _is_same_file(src_file, claimed_tmp):
-                        src_file.unlink()
+                    move_source.unlink()
+                    moved_success = True
                     return candidate, had_conflict
                 except FileExistsError:
                     continue
                 except OSError:
-                    # 2) 다른 볼륨(EXDEV 등): 검증 완료된 move_source를 대상 폴더 임시 파일에 복사 후 공개
+                    # 3) 다른 볼륨(EXDEV) 또는 하드링크 미지원: 대상 폴더의 임시 파일에 복사+fsync+해시검증
                     staged_tmp = _stage_copy_to_temp(
                         move_source, candidate.parent, expected_sha256=expected_sha256
                     )
 
-            # 스테이징 완료된 임시 파일을 최종 후보 이름으로 원자적 공개 (덮어쓰기 불가)
-            try:
-                os.link(str(staged_tmp), str(candidate))
-                try:
-                    staged_tmp.unlink()
-                except OSError:
-                    pass
+            # 스테이징 완료된 임시 파일을 최종 후보 이름으로 덮어쓰기 없이 공개
+            if _publish_staged_no_overwrite(staged_tmp, candidate):
                 staged_tmp = None
-                if claimed_tmp is None or _is_same_file(src_file, claimed_tmp):
-                    try:
-                        src_file.unlink()
-                    except FileNotFoundError:
-                        pass
+                move_source.unlink()
+                moved_success = True
                 return candidate, had_conflict
-            except FileExistsError:
-                continue
+    except Exception:
+        if claimed_tmp is not None and not moved_success:
+            _return_claimed_file(claimed_tmp, src_file)
+            claimed_tmp = None
+        raise
     finally:
-        if claimed_tmp is not None and claimed_tmp.exists():
-            try:
-                claimed_tmp.unlink()
-            except OSError:
-                pass
         if staged_tmp is not None and staged_tmp.exists():
             try:
                 staged_tmp.unlink()
+            except OSError:
+                pass
+        if claimed_tmp is not None and claimed_tmp.exists() and moved_success:
+            try:
+                claimed_tmp.unlink()
             except OSError:
                 pass
 

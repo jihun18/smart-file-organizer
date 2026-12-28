@@ -659,9 +659,9 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
 
         def swap_dst_right_after_hash(p: Path):
             digest = orig_sha256(p)
-            if not swapped["done"] and p.name.startswith(".sfo_verify_"):
+            if not swapped["done"] and p.name.startswith(".sfo_claim_"):
                 swapped["done"] = True
-                tu_dst.rename(tu_dst.with_name("externally_renamed.txt"))
+                # os.rename으로 선점된 직후, 정리 폴더의 원래 경로(tu_dst)에 새 파일이 들어온 상황
                 tu_dst.write_text("INTRUDER_REPLACED_FILE", encoding="utf-8")
             return digest
 
@@ -670,6 +670,50 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
 
         assert tu_src.exists() and tu_src.read_text(encoding="utf-8") == "VERIFIED_ORIGINAL_OBJECT"
         assert tu_dst.exists() and tu_dst.read_text(encoding="utf-8") == "INTRUDER_REPLACED_FILE"
+
+        # 크래시 회귀 테스트 10b: 하드링크 미지원(EXDEV) 복사 경로에서도 복사 검증 후 dst에 새로 들어온 파일이 삭제되지 않음
+        nh_dir = tmp_path / "undo_non_hardlink_new_file"
+        nh_watch = nh_dir / "Downloads"
+        nh_target = nh_dir / "Sorted"
+        nh_watch.mkdir(parents=True)
+        nh_cfg = dict(base_cfg)
+        nh_cfg["watch_dir"] = str(nh_watch)
+        nh_cfg["target_root"] = str(nh_target)
+        nh_hist = nh_dir / organizer.HISTORY_FILENAME
+        nh_log = nh_dir / organizer.LOG_FILENAME
+        nh_clf = organizer.HybridClassifier(nh_cfg, force_no_ai=True, log_path=nh_log)
+
+        nh_src = nh_watch / "견적서_비하드링크.txt"
+        nh_src.write_text("OLD_FILE_NON_HARDLINK", encoding="utf-8")
+        nh_rec = organizer.process_file(
+            nh_src, nh_cfg, nh_clf, nh_hist, "b-nh", dry_run=False, log_path=nh_log
+        )
+        assert nh_rec is not None
+        nh_dst = Path(nh_rec["dst"])
+
+        orig_link_nh = organizer.os.link
+        orig_stage_copy = organizer._stage_copy_to_temp
+
+        def fail_cross_link(s_str, d_str):
+            # move_source -> candidate 직접 링크는 EXDEV로 실패시켜 스테이징 복사 경로 강제
+            if Path(s_str).name.startswith(".sfo_claim_"):
+                raise OSError(18, "Simulated cross-device link")
+            return orig_link_nh(s_str, d_str)
+
+        def stage_and_drop_new_file(src_f, dest_dir, expected_sha256=None):
+            staged = orig_stage_copy(src_f, dest_dir, expected_sha256=expected_sha256)
+            # 복사본 검증이 끝난 직후, 정리 폴더의 원래 경로(nh_dst)에 새 파일이 들어온 상황
+            nh_dst.write_text("NEW_FILE_IN_SORTED_FOLDER", encoding="utf-8")
+            return staged
+
+        with (
+            patch("organizer.os.link", side_effect=fail_cross_link),
+            patch("organizer._stage_copy_to_temp", side_effect=stage_and_drop_new_file),
+        ):
+            organizer.run_undo(nh_hist, undo_all=False, log_path=nh_log)
+
+        assert nh_src.exists() and nh_src.read_text(encoding="utf-8") == "OLD_FILE_NON_HARDLINK"
+        assert nh_dst.exists() and nh_dst.read_text(encoding="utf-8") == "NEW_FILE_IN_SORTED_FOLDER"
 
         # 크래시 회귀 테스트 11: 이동 후 최종 committed 이력 쓰기 실패 시 pending 상태와 미확정 경고를 정직하게 보고
         cmt_dir = tmp_path / "commit_perm_error"
