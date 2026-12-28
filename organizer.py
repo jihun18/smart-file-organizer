@@ -692,22 +692,37 @@ def _sha256_file(path: Path) -> str | None:
         return None
 
 
-def _stage_copy_to_temp(src_file: Path, dest_dir: Path) -> Path:
-    """볼륨 간(EXDEV) 복사 시 최종 이름이 아닌 숨김 임시 파일에 먼저 끝까지 복사·fsync합니다."""
+class HashMismatchError(OSError):
+    """이동 직전 검증한 실제 파일 객체의 해시가 기대값과 일치하지 않을 때 발생합니다."""
+
+
+def _stage_copy_from_stream(
+    src_f: Any,
+    dest_dir: Path,
+    expected_sha256: str | None = None,
+    stat_source: Path | None = None,
+) -> Path:
+    """이미 열어둔 파일 스트림에서 임시 파일로 복사하며 동시에 SHA-256을 검증합니다."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     tmp_stage = dest_dir / f".sfo_copy_{uuid.uuid4().hex[:10]}.tmp"
-    src_size = src_file.stat().st_size
+    hasher = hashlib.sha256()
     try:
-        with src_file.open("rb") as src_f, tmp_stage.open("wb") as dst_f:
-            shutil.copyfileobj(src_f, dst_f)
+        with tmp_stage.open("wb") as dst_f:
+            while True:
+                chunk = src_f.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                dst_f.write(chunk)
             dst_f.flush()
             os.fsync(dst_f.fileno())
-        if tmp_stage.stat().st_size != src_size:
-            raise OSError("임시 복사본 크기가 원본과 일치하지 않습니다.")
-        try:
-            shutil.copystat(str(src_file), str(tmp_stage))
-        except OSError:
-            pass
+        if expected_sha256 is not None and hasher.hexdigest() != expected_sha256:
+            raise HashMismatchError("복사한 파일 객체의 해시가 기대값과 일치하지 않습니다.")
+        if stat_source is not None:
+            try:
+                shutil.copystat(str(stat_source), str(tmp_stage))
+            except OSError:
+                pass
         return tmp_stage
     except Exception:
         try:
@@ -718,32 +733,66 @@ def _stage_copy_to_temp(src_file: Path, dest_dir: Path) -> Path:
         raise
 
 
+def _stage_copy_to_temp(
+    src_file: Path, dest_dir: Path, expected_sha256: str | None = None
+) -> Path:
+    """볼륨 간(EXDEV) 복사 시 최종 이름이 아닌 숨김 임시 파일에 먼저 끝까지 복사·fsync·해시검증합니다."""
+    with src_file.open("rb") as src_f:
+        return _stage_copy_from_stream(
+            src_f, dest_dir, expected_sha256=expected_sha256, stat_source=src_file
+        )
+
+
 def _safe_move_no_overwrite(
     src_file: Path,
     desired_dst: Path,
     conflict_suffix: str = "",
     before_claim: Callable[[Path], None] | None = None,
+    expected_sha256: str | None = None,
 ) -> tuple[Path, bool]:
-    """OS 수준 원자적 생성(os.link / 임시 스테이징 후 공개)으로 기존 파일을 덮어쓰거나 미완성 파일을 노출하지 않습니다."""
+    """OS 수준 원자적 생성과 단일 파일 객체 고정(claim)으로 덮어쓰기와 해시-이동 간 TOCTOU를 모두 차단합니다."""
     desired_dst.parent.mkdir(parents=True, exist_ok=True)
+    claimed_tmp: Path | None = None
     staged_tmp: Path | None = None
+    move_source = src_file
 
     try:
+        # expected_sha256이 지정된 경우: 경로가 아니라 '실제 파일 객체'를 먼저 고정(하드링크)해 해시 검증 후 그 객체만 이동
+        if expected_sha256 is not None:
+            candidate_claim = src_file.parent / f".sfo_verify_{uuid.uuid4().hex[:10]}.tmp"
+            try:
+                os.link(str(src_file), str(candidate_claim))
+                claimed_tmp = candidate_claim
+                if _sha256_file(claimed_tmp) != expected_sha256:
+                    raise HashMismatchError("고정된 파일 객체의 해시가 기대값과 일치하지 않습니다.")
+                move_source = claimed_tmp
+            except HashMismatchError:
+                raise
+            except OSError:
+                # 하드링크 미지원 파일시스템: 단일 오픈 fd에서 해시 검증과 스테이징 복사를 동시에 수행
+                staged_tmp = _stage_copy_to_temp(
+                    src_file, desired_dst.parent, expected_sha256=expected_sha256
+                )
+
         for candidate, had_conflict in _iter_conflict_candidates(desired_dst, conflict_suffix):
             if before_claim is not None:
                 before_claim(candidate)
 
-            # 1) 동일 볼륨(또는 이미 스테이징된 임시 파일이 없는 경우): os.link로 원자적 이동
+            # 1) 동일 볼륨: 고정된 move_source(검증 완료 객체)에서 candidate로 원자적 링크
             if staged_tmp is None:
                 try:
-                    os.link(str(src_file), str(candidate))
-                    src_file.unlink()
+                    os.link(str(move_source), str(candidate))
+                    # 원본 경로가 아직 같은 파일 객체를 가리킬 때만 unlink (교체된 새 파일 보호)
+                    if claimed_tmp is None or _is_same_file(src_file, claimed_tmp):
+                        src_file.unlink()
                     return candidate, had_conflict
                 except FileExistsError:
                     continue
                 except OSError:
-                    # 2) 다른 볼륨(EXDEV 등): 대상 폴더의 임시 파일에 완전히 복사+fsync 후 원자적 공개
-                    staged_tmp = _stage_copy_to_temp(src_file, candidate.parent)
+                    # 2) 다른 볼륨(EXDEV 등): 검증 완료된 move_source를 대상 폴더 임시 파일에 복사 후 공개
+                    staged_tmp = _stage_copy_to_temp(
+                        move_source, candidate.parent, expected_sha256=expected_sha256
+                    )
 
             # 스테이징 완료된 임시 파일을 최종 후보 이름으로 원자적 공개 (덮어쓰기 불가)
             try:
@@ -753,11 +802,20 @@ def _safe_move_no_overwrite(
                 except OSError:
                     pass
                 staged_tmp = None
-                src_file.unlink()
+                if claimed_tmp is None or _is_same_file(src_file, claimed_tmp):
+                    try:
+                        src_file.unlink()
+                    except FileNotFoundError:
+                        pass
                 return candidate, had_conflict
             except FileExistsError:
                 continue
     finally:
+        if claimed_tmp is not None and claimed_tmp.exists():
+            try:
+                claimed_tmp.unlink()
+            except OSError:
+                pass
         if staged_tmp is not None and staged_tmp.exists():
             try:
                 staged_tmp.unlink()
@@ -965,24 +1023,31 @@ def process_file(
             log_message(f"[이동실패] {src.name} 이동 중 오류 발생: {exc}", log_path)
             return None
 
-        # 3) 이동 완료 후 이력을 committed로 확정 (실제 최종 경로 반영)
+        # 3) 이동 완료 후 이력을 committed로 확정 (실제 디스크 저장 성공 여부에 따라 상태와 로그를 정직하게 보고)
         actual_dst_str = str(actual_dst.resolve())
         record["dst"] = actual_dst_str
-        record["status"] = "committed"
-        _update_history_status(
-            history_path,
-            op_id,
-            "committed",
-            fallback_record=record,
-            updated_dst=actual_dst_str,
-        )
-
-        # 4) 이동 및 이력 확정 후에만 이동완료 로그 출력
         rel_actual = actual_dst.relative_to(target_root)
-        log_message(
-            f"[이동완료] {src.name}  -->  {rel_actual}  ({result.method}: {result.reason})",
-            log_path,
-        )
+        try:
+            _update_history_status(
+                history_path,
+                op_id,
+                "committed",
+                fallback_record=record,
+                updated_dst=actual_dst_str,
+                raise_on_error=True,
+            )
+            record["status"] = "committed"
+            log_message(
+                f"[이동완료] {src.name}  -->  {rel_actual}  ({result.method}: {result.reason})",
+                log_path,
+            )
+        except OSError as exc:
+            record["status"] = "pending"
+            log_message(
+                f"[이동완료-이력미확정] {src.name}  -->  {rel_actual} "
+                f"(이력 확정 저장 실패: {exc} — 재시작/Undo 시 자동 확정됩니다)",
+                log_path,
+            )
 
         # 5) 영수증·명세서 가계부 CSV 자동 기록
         if will_record_ledger:
@@ -1170,8 +1235,18 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
             dst = Path(entry["dst"])
             if dst.exists():
                 expected_sha = entry.get("src_sha256")
-                if expected_sha and _sha256_file(dst) != expected_sha:
-                    # 정리 폴더의 파일이 다른 파일로 교체된 경우: 이동하지 않고 파일과 이력을 모두 보존
+                # 단일 파일 객체 고정(claim) + 해시 검증 + 원자적 이동을 한 번에 수행해 TOCTOU 제거
+                try:
+                    restore_target, had_conflict = _safe_move_no_overwrite(
+                        dst,
+                        src,
+                        conflict_suffix="_복구",
+                        before_claim=lambda cand, _d=dst: mark_undo_suppressed(
+                            history_path, cand, fingerprint_source=_d
+                        ),
+                        expected_sha256=expected_sha,
+                    )
+                except HashMismatchError:
                     review_entry = dict(entry)
                     review_entry["status"] = "needs_review"
                     remaining.append(review_entry)
@@ -1181,15 +1256,6 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
                     )
                     continue
 
-                # 이동 시점에 OS 원자적 충돌 검사로 덮어쓰기 차단 + 이동 전후 지문 억제 등록
-                restore_target, had_conflict = _safe_move_no_overwrite(
-                    dst,
-                    src,
-                    conflict_suffix="_복구",
-                    before_claim=lambda cand, _d=dst: mark_undo_suppressed(
-                        history_path, cand, fingerprint_source=_d
-                    ),
-                )
                 mark_undo_suppressed(history_path, restore_target, fingerprint_source=restore_target)
                 if had_conflict:
                     log_message(

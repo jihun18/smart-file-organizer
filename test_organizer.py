@@ -394,7 +394,7 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         exdev_src.write_text("COMPLETE_100_PERCENT_ORIGINAL_CONTENT", encoding="utf-8")
 
         child_code = (
-            "import errno, os, shutil, sys\n"
+            "import errno, os, sys\n"
             "from pathlib import Path\n"
             f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
             "import organizer\n"
@@ -403,12 +403,15 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
             "    if Path(s).name == '견적서_볼륨간.txt':\n"
             "        raise OSError(errno.EXDEV, 'Invalid cross-device link')\n"
             "    return orig_link(s, d)\n"
-            "def crash_copy(fsrc, fdst, length=0):\n"
-            "    fdst.write(fsrc.read(3))\n"
-            "    fdst.flush()\n"
+            "def crash_stage(src_f, dest_dir, expected_sha256=None, stat_source=None):\n"
+            "    dest_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    tmp = dest_dir / '.sfo_copy_crash.tmp'\n"
+            "    with tmp.open('wb') as f:\n"
+            "        f.write(src_f.read(3))\n"
+            "        f.flush()\n"
             "    os._exit(137)\n"
             "os.link = fake_link\n"
-            "shutil.copyfileobj = crash_copy\n"
+            "organizer._stage_copy_from_stream = crash_stage\n"
             f"cfg = organizer.load_config(Path({str(exdev_cfg_path)!r}))\n"
             f"hist = Path({str(exdev_hist)!r})\n"
             f"logp = Path({str(exdev_log)!r})\n"
@@ -630,6 +633,80 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         assert perm_src.exists() and perm_src.read_text(encoding="utf-8") == "MUST_NOT_MOVE_WITHOUT_HISTORY"
         assert not list((perm_target / "업무/견적_계약").glob("*_2.txt"))
         assert perm_injected["first_dst"].read_text(encoding="utf-8") == "EXISTING_FIRST_FILE"
+
+        # 크래시 회귀 테스트 10: Undo 해시 검증 직후 dst가 다른 파일로 교체되어도 검증한 파일 객체만 복구(TOCTOU 차단)
+        toctou_u_dir = tmp_path / "undo_hash_toctou"
+        toctou_u_watch = toctou_u_dir / "Downloads"
+        toctou_u_target = toctou_u_dir / "Sorted"
+        toctou_u_watch.mkdir(parents=True)
+        toctou_u_cfg = dict(base_cfg)
+        toctou_u_cfg["watch_dir"] = str(toctou_u_watch)
+        toctou_u_cfg["target_root"] = str(toctou_u_target)
+        toctou_u_hist = toctou_u_dir / organizer.HISTORY_FILENAME
+        toctou_u_log = toctou_u_dir / organizer.LOG_FILENAME
+        toctou_u_clf = organizer.HybridClassifier(toctou_u_cfg, force_no_ai=True, log_path=toctou_u_log)
+
+        tu_src = toctou_u_watch / "견적서_토크투.txt"
+        tu_src.write_text("VERIFIED_ORIGINAL_OBJECT", encoding="utf-8")
+        tu_rec = organizer.process_file(
+            tu_src, toctou_u_cfg, toctou_u_clf, toctou_u_hist, "b-tu", dry_run=False, log_path=toctou_u_log
+        )
+        assert tu_rec is not None
+        tu_dst = Path(tu_rec["dst"])
+
+        orig_sha256 = organizer._sha256_file
+        swapped = {"done": False}
+
+        def swap_dst_right_after_hash(p: Path):
+            digest = orig_sha256(p)
+            if not swapped["done"] and p.name.startswith(".sfo_verify_"):
+                swapped["done"] = True
+                tu_dst.rename(tu_dst.with_name("externally_renamed.txt"))
+                tu_dst.write_text("INTRUDER_REPLACED_FILE", encoding="utf-8")
+            return digest
+
+        with patch("organizer._sha256_file", side_effect=swap_dst_right_after_hash):
+            organizer.run_undo(toctou_u_hist, undo_all=False, log_path=toctou_u_log)
+
+        assert tu_src.exists() and tu_src.read_text(encoding="utf-8") == "VERIFIED_ORIGINAL_OBJECT"
+        assert tu_dst.exists() and tu_dst.read_text(encoding="utf-8") == "INTRUDER_REPLACED_FILE"
+
+        # 크래시 회귀 테스트 11: 이동 후 최종 committed 이력 쓰기 실패 시 pending 상태와 미확정 경고를 정직하게 보고
+        cmt_dir = tmp_path / "commit_perm_error"
+        cmt_watch = cmt_dir / "Downloads"
+        cmt_target = cmt_dir / "Sorted"
+        cmt_watch.mkdir(parents=True)
+        cmt_cfg = dict(base_cfg)
+        cmt_cfg["watch_dir"] = str(cmt_watch)
+        cmt_cfg["target_root"] = str(cmt_target)
+        cmt_hist = cmt_dir / organizer.HISTORY_FILENAME
+        cmt_log = cmt_dir / organizer.LOG_FILENAME
+        cmt_clf = organizer.HybridClassifier(cmt_cfg, force_no_ai=True, log_path=cmt_log)
+
+        cmt_src = cmt_watch / "견적서_확정실패.txt"
+        cmt_src.write_text("MOVED_BUT_PENDING_COMMIT", encoding="utf-8")
+
+        def fail_on_commit_write(h_path, entries):
+            for e in entries:
+                if e.get("status") == "committed":
+                    raise PermissionError("Simulated PermissionError on final commit")
+            return orig_write_entries(h_path, entries)
+
+        with patch("organizer._write_history_entries", side_effect=fail_on_commit_write):
+            cmt_rec = organizer.process_file(
+                cmt_src, cmt_cfg, cmt_clf, cmt_hist, "b-cmt", dry_run=False, log_path=cmt_log
+            )
+        assert cmt_rec is not None
+        assert cmt_rec["status"] == "pending", "디스크 이력이 pending이면 반환값도 pending이어야 함"
+        disk_entries = organizer._read_history_entries(cmt_hist)
+        assert len(disk_entries) == 1 and disk_entries[0]["status"] == "pending"
+        log_text = cmt_log.read_text(encoding="utf-8")
+        assert "[이동완료-이력미확정]" in log_text
+        assert "[이동완료] " not in log_text
+
+        # 권한 오류 해소 후 Undo 실행 시 정상 복구
+        organizer.run_undo(cmt_hist, undo_all=False, log_path=cmt_log)
+        assert cmt_src.exists() and cmt_src.read_text(encoding="utf-8") == "MOVED_BUT_PENDING_COMMIT"
 
 
 def _find_korean_font() -> str | None:
