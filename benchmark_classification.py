@@ -464,6 +464,7 @@ def evaluate_mode(
                     "predicted": actual,
                     "actual_category": actual,
                     "recommended_category": res.recommended_category,
+                    "embedding_top_category": res.embedding_top_category,
                     "recommend_outcome": recommend_outcome,
                     "embedding_score": res.embedding_score,
                     "embedding_margin": res.embedding_margin,
@@ -609,6 +610,173 @@ def format_markdown_report(results: list[dict[str, Any]]) -> str:
     return "\n".join(lines).strip()
 
 
+DEFAULT_SWEEP_SCORES = (0.35, 0.40, 0.45, 0.50, 0.55)
+DEFAULT_SWEEP_MARGINS = (0.02, 0.04, 0.05, 0.08)
+
+
+def _simulate_threshold_on_records(
+    records: list[dict[str, Any]],
+    min_score: float,
+    min_margin: float,
+) -> dict[str, Any]:
+    """캐시된 임베딩 후보 원점수에서 (min_score, min_margin) 기준의 정추천·오추천·보류·실패를 계산합니다."""
+    emb_candidates = [
+        rec
+        for rec in records
+        if rec.get("method") in {"embedding_recommend", "embedding_deferred", "unsorted"}
+    ]
+    rec_total = 0
+    rec_correct = 0
+    rec_wrong = 0
+    deferred = 0
+    failed = 0
+    for rec in emb_candidates:
+        top_cat = rec.get("embedding_top_category")
+        raw_score = rec.get("embedding_score")
+        raw_margin = rec.get("embedding_margin")
+        if top_cat is None or raw_score is None or raw_margin is None:
+            failed += 1
+            deferred += 1
+            continue
+        score = float(raw_score)
+        margin = float(raw_margin)
+        if score >= min_score and margin >= min_margin:
+            rec_total += 1
+            if top_cat == rec["expected"]:
+                rec_correct += 1
+            else:
+                rec_wrong += 1
+        else:
+            deferred += 1
+    precision_pct = round((rec_correct / rec_total) * 100.0, 1) if rec_total else None
+    return {
+        "min_score": min_score,
+        "min_margin": min_margin,
+        "candidates": len(emb_candidates),
+        "recommended": rec_total,
+        "correct": rec_correct,
+        "misrouted": rec_wrong,
+        "deferred": deferred,
+        "failed": failed,
+        "precision_pct": precision_pct,
+    }
+
+
+def sweep_embedding_thresholds(
+    cfg: dict[str, Any],
+    tune_cases: list[BenchmarkCase],
+    eval_cases: list[BenchmarkCase] | None = None,
+    min_scores: tuple[float, ...] = DEFAULT_SWEEP_SCORES,
+    min_margins: tuple[float, ...] = DEFAULT_SWEEP_MARGINS,
+) -> dict[str, Any]:
+    """튜닝 표본에서 (min_score, min_margin)을 탐색하고, 별도 평가 표본으로 최종 검증합니다."""
+    tune_eval = evaluate_mode(cfg, "embedding", cases=tune_cases)
+    if not tune_eval.get("available"):
+        return {
+            "available": False,
+            "error": tune_eval.get("error", "임베딩 모델을 사용할 수 없습니다."),
+        }
+
+    tune_grid: list[dict[str, Any]] = []
+    for ms in min_scores:
+        for mm in min_margins:
+            tune_grid.append(_simulate_threshold_on_records(tune_eval["records"], ms, mm))
+
+    # 선택 기준: 오추천 최소화 -> 정추천 최대화 -> 더 보수적인 높은 임곗값(min_score, min_margin) 우선
+    best_tune = min(
+        tune_grid,
+        key=lambda row: (row["misrouted"], -row["correct"], -row["min_score"], -row["min_margin"]),
+    )
+
+    eval_available: bool | None = None
+    eval_error: str | None = None
+    eval_total: int | None = None
+    holdout_selected: dict[str, Any] | None = None
+    if eval_cases is not None:
+        eval_total = len(eval_cases)
+        holdout_summary = evaluate_mode(cfg, "embedding", cases=eval_cases)
+        if holdout_summary.get("available"):
+            eval_available = True
+            eval_total = holdout_summary["total"]
+            holdout_selected = _simulate_threshold_on_records(
+                holdout_summary["records"],
+                best_tune["min_score"],
+                best_tune["min_margin"],
+            )
+        else:
+            eval_available = False
+            eval_error = str(holdout_summary.get("error", "별도 평가 표본 실행 실패"))
+
+    return {
+        "available": True,
+        "model": tune_eval.get("model"),
+        "tune_total": tune_eval["total"],
+        "tune_candidates": best_tune["candidates"],
+        "tune_failed": best_tune["failed"],
+        "tune_grid": tune_grid,
+        "selected": best_tune,
+        "eval_available": eval_available,
+        "eval_error": eval_error,
+        "eval_total": eval_total,
+        "eval_selected": holdout_selected,
+        "first_embed_ms": tune_eval.get("first_embed_ms"),
+        "subsequent_embed_avg_ms": tune_eval.get("subsequent_embed_avg_ms"),
+    }
+
+
+def format_sweep_report(sweep: dict[str, Any]) -> str:
+    if not sweep.get("available"):
+        return f"[실패] 임베딩 임곗값 탐색 불가: {sweep.get('error', '')}"
+
+    lines: list[str] = []
+    fail_note = f", 호출 실패 {sweep.get('tune_failed', 0)}건" if sweep.get("tune_failed") else ""
+    lines.append(
+        f"### 임베딩 추천 임곗값 탐색 ({sweep.get('model')}) — "
+        f"튜닝 표본 {sweep['tune_total']}건 (규칙 보류 후보 {sweep['tune_candidates']}건{fail_note})"
+    )
+    lines.append("")
+    lines.append("| min_score | min_margin | 추천 채택 | 정추천 | 오추천 | 보류 (실패 포함) | 호출 실패 | 추천 정밀도 |")
+    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for row in sweep["tune_grid"]:
+        prec = _fmt_ratio(row["precision_pct"], row["correct"], row["recommended"])
+        lines.append(
+            f"| {row['min_score']:.2f} | {row['min_margin']:.2f} "
+            f"| {row['recommended']}건 | {row['correct']}건 | {row['misrouted']}건 "
+            f"| {row['deferred']}건 | {row['failed']}건 | {prec} |"
+        )
+    lines.append("")
+    sel = sweep["selected"]
+    lines.append(
+        f"- **튜닝 표본 최적 후보:** `min_score={sel['min_score']:.2f}`, `min_margin={sel['min_margin']:.2f}` "
+        f"(정추천 {sel['correct']}건, 오추천 {sel['misrouted']}건, 보류 {sel['deferred']}건, 호출 실패 {sel['failed']}건)"
+    )
+
+    if sweep.get("eval_available") is True and sweep.get("eval_selected") is not None:
+        ev = sweep["eval_selected"]
+        ev_prec = _fmt_ratio(ev["precision_pct"], ev["correct"], ev["recommended"])
+        lines.append("")
+        lines.append(
+            f"#### 최종 평가 표본 검증 (별도 Holdout {sweep['eval_total']}건 · 규칙 보류 후보 {ev['candidates']}건)"
+        )
+        lines.append(
+            f"- 적용 기준 `min_score={ev['min_score']:.2f}`, `min_margin={ev['min_margin']:.2f}`: "
+            f"추천 채택 **{ev['recommended']}건** (정추천 **{ev['correct']}건**, 오추천 **{ev['misrouted']}건**, "
+            f"보류 **{ev['deferred']}건**, 호출 실패 **{ev['failed']}건**, 정밀도 {ev_prec})"
+        )
+    elif sweep.get("eval_available") is False:
+        lines.append("")
+        lines.append(
+            f"#### 최종 평가 표본 검증 실패 (별도 Holdout {sweep.get('eval_total')}건)"
+        )
+        lines.append(f"- [오류] 별도 평가 표본을 실행하지 못했습니다: {sweep.get('eval_error')}")
+    else:
+        lines.append(
+            "> [주의] `--eval-dataset`이 지정되지 않아 단일 표본에서만 탐색했습니다. "
+            "실제 적용 전에는 임곗값 선택에 쓰지 않은 별도 승인 표본(`--eval-dataset`)으로 오추천 건수를 검증하세요."
+        )
+    return "\n".join(lines).strip()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="한국어 문서 분류 품질 벤치마크")
     parser.add_argument(
@@ -630,6 +798,18 @@ def main() -> int:
         help="외부 승인 표본 JSON 파일 경로 (미지정 시 기본 30건 합성 회귀셋 사용)",
     )
     parser.add_argument(
+        "--eval-dataset",
+        dest="eval_dataset",
+        type=Path,
+        default=None,
+        help="--sweep 시 임곗값 선택에 쓰지 않는 최종 평가용 Holdout JSON 파일 경로",
+    )
+    parser.add_argument(
+        "--sweep",
+        action="store_true",
+        help="임베딩 (min_score, min_margin) 조합별 정추천·오추천·보류 건수 탐색",
+    )
+    parser.add_argument(
         "--json",
         dest="json_out",
         type=Path,
@@ -645,6 +825,18 @@ def main() -> int:
 
     cfg = organizer.load_config(args.config)
     cases = _load_external_cases(args.dataset) if args.dataset else BENCHMARK_CASES
+
+    if args.sweep:
+        eval_cases = _load_external_cases(args.eval_dataset) if args.eval_dataset else None
+        sweep_res = sweep_embedding_thresholds(cfg, tune_cases=cases, eval_cases=eval_cases)
+        if args.json_out:
+            args.json_out.write_text(
+                json.dumps(sweep_res, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        print(format_sweep_report(sweep_res))
+        return 0 if sweep_res.get("available") else 1
+
     if args.mode == "both":
         modes = ["lite", "ollama"]
     elif args.mode == "all":
