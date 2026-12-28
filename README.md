@@ -5,7 +5,7 @@
 유료 API 키 없이 내 PC 안에서 동작하는 **다운로드 폴더 실시간 자동 정리 비서**입니다.  
 **AI 없이 초경량(가벼운 버전)**으로만 쓸 수도 있고, 원할 때 **로컬 한국어 OCR(RapidOCR `PP-OCRv5` mobile)**이나 **무료 로컬 AI(Ollama)**를 붙여 확장할 수 있습니다.
 
-- **지원 환경:** Python 3.10 ~ 3.12 (Windows · Ubuntu GitHub Actions 자동 검증, macOS `.command` 스크립트 포함)
+- **지원 환경:** Python 3.10 ~ 3.12 (Windows · Ubuntu Python 3.10/3.12 및 macOS Lite Python 3.12 GitHub Actions 자동 검증)
 - **라이선스:** MIT ([LICENSE](LICENSE))
 
 ---
@@ -44,7 +44,7 @@
 
 - **한국 문서 본문 읽기:** `PDF`, `DOCX`, `PPTX`, `XLSX`, `HWPX`, `HWP`*(암호 미설정 v5)*, `TXT/MD/CSV`
 - **스캔 PDF & 영수증 사진 한국어 OCR:** `RapidOCR`의 한국어 `PP-OCRv5` mobile 모델 명시 사용, 오류 발생 시 로그에 원인 표시 *(표준/풀 버전)*
-- **영수증 가계부 CSV 자동 기록:** `일상/금융_영수증` 분류 파일의 거래일자·금액을 `자동정리/가계부_영수증.csv`(UTF-8 BOM)에 자동 기록·갱신 및 일반 Undo 시 자동 정리
+- **영수증 가계부 CSV 자동 기록:** `일상/금융_영수증` 분류 파일의 거래일자·금액을 `자동정리/가계부_영수증.csv`(UTF-8 BOM)에 자동 기록·갱신 및 Undo(복합 충돌 재시도 포함) 시 자동 정리
 - **파일명 자동 정돈:** `- 복사본`, `(1)`, `- Copy` 제거 + `YYYY-MM-DD_` 날짜 통일
 - **트레이/메뉴바 숨김 실행:** 검은 창 없이 시계 옆(Windows) 또는 상단 메뉴바(macOS) 아이콘으로 실행 (일시정지 / 1회 정리 / 되돌리기 / 폴더 열기 / 로그 보기)
 
@@ -99,7 +99,7 @@
 
 ## 자동 테스트 실행
 
-GitHub Actions에서 Windows·Ubuntu 환경의 Lite 및 Standard(실제 한글 OCR 포함) 4개 잡을 자동 검증합니다. 로컬에서도 아래 명령어로 전체 안전성·OCR 회귀 테스트를 실행할 수 있습니다.
+GitHub Actions에서 Windows·Ubuntu(Python 3.10/3.12 Lite 및 Python 3.12 Standard+실제 한글 OCR)와 macOS(Python 3.12 Lite) 총 7개 잡을 자동 검증합니다. 로컬에서도 아래 명령어로 전체 안전성·OCR 회귀 테스트를 실행할 수 있습니다.
 
 ```bash
 python -X utf8 test_organizer.py
