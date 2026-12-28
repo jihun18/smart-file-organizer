@@ -403,7 +403,11 @@ def evaluate_mode(
     deferred = 0
     auto_moved = 0
     auto_correct = 0
+    recommended_count = 0
+    recommended_correct = 0
+    recommended_misrouted = 0
     confusion_counts: dict[str, int] = {}
+    recommend_confusion_counts: dict[str, int] = {}
     total_ms = 0.0
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -415,19 +419,15 @@ def evaluate_mode(
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             total_ms += elapsed_ms
 
-            # embedding recommend_only 모드에서는 실제 파일은 확인필요에 남고 recommended_category로 품질을 평가
-            predicted = (
-                res.recommended_category
-                if mode == "embedding" and res.recommended_category
-                else res.category
-            )
-            is_unsorted = predicted == unsorted_name
+            # 실제 파일 이동 결과(res.category)와 추천 전용 결과(res.recommended_category)를 분리 집계
+            actual = res.category
+            is_unsorted = actual == unsorted_name
             if is_unsorted:
                 unsorted_total += 1
             else:
                 auto_moved += 1
 
-            if predicted == case.expected:
+            if actual == case.expected:
                 outcome = "correct"
                 correct += 1
                 if not is_unsorted:
@@ -438,8 +438,22 @@ def evaluate_mode(
             else:
                 outcome = "misrouted"
                 misrouted += 1
-                pair_key = f"{case.expected} → {predicted}"
+                pair_key = f"{case.expected} → {actual}"
                 confusion_counts[pair_key] = confusion_counts.get(pair_key, 0) + 1
+
+            recommend_outcome: str | None = None
+            if res.method == "embedding_recommend" and res.recommended_category:
+                recommended_count += 1
+                if res.recommended_category == case.expected:
+                    recommended_correct += 1
+                    recommend_outcome = "correct"
+                else:
+                    recommended_misrouted += 1
+                    recommend_outcome = "misrouted"
+                    rec_pair = f"{case.expected} → {res.recommended_category}"
+                    recommend_confusion_counts[rec_pair] = (
+                        recommend_confusion_counts.get(rec_pair, 0) + 1
+                    )
 
             records.append(
                 {
@@ -447,9 +461,10 @@ def evaluate_mode(
                     "filename": case.filename,
                     "group": case.group,
                     "expected": case.expected,
-                    "predicted": predicted,
-                    "actual_category": res.category,
+                    "predicted": actual,
+                    "actual_category": actual,
                     "recommended_category": res.recommended_category,
+                    "recommend_outcome": recommend_outcome,
                     "embedding_score": res.embedding_score,
                     "embedding_margin": res.embedding_margin,
                     "method": res.method,
@@ -468,8 +483,14 @@ def evaluate_mode(
         if len(embed_latencies) > 1
         else None
     )
-    auto_precision_pct = round((auto_correct / auto_moved) * 100.0, 1) if auto_moved else 100.0
+    auto_precision_pct = round((auto_correct / auto_moved) * 100.0, 1) if auto_moved else None
+    recommend_precision_pct = (
+        round((recommended_correct / recommended_count) * 100.0, 1) if recommended_count else None
+    )
     confusion_pairs = sorted(confusion_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    recommend_confusion_pairs = sorted(
+        recommend_confusion_counts.items(), key=lambda kv: (-kv[1], kv[0])
+    )
 
     return {
         "mode": mode,
@@ -483,7 +504,12 @@ def evaluate_mode(
         "auto_moved": auto_moved,
         "auto_correct": auto_correct,
         "auto_precision_pct": auto_precision_pct,
+        "recommended_count": recommended_count,
+        "recommended_correct": recommended_correct,
+        "recommended_misrouted": recommended_misrouted,
+        "recommend_precision_pct": recommend_precision_pct,
         "confusion_pairs": confusion_pairs,
+        "recommend_confusion_pairs": recommend_confusion_pairs,
         "accuracy_pct": round((correct / total) * 100.0, 1) if total else 0.0,
         "misroute_pct": round((misrouted / total) * 100.0, 1) if total else 0.0,
         "unsorted_pct": round((unsorted_total / total) * 100.0, 1) if total else 0.0,
@@ -504,6 +530,12 @@ def _mode_label(r: dict[str, Any]) -> str:
     return f"규칙 + Ollama ({r.get('model')})"
 
 
+def _fmt_ratio(pct: float | None, num: int, den: int) -> str:
+    if pct is None or den == 0:
+        return f"— ({num}/{den})"
+    return f"**{pct}%** ({num}/{den})"
+
+
 def format_markdown_report(results: list[dict[str, Any]]) -> str:
     total_count = next((r.get("total", 0) for r in results if r.get("available")), len(BENCHMARK_CASES))
     lite_base = next((r for r in results if r.get("mode") == "lite" and r.get("available")), None)
@@ -511,17 +543,22 @@ def format_markdown_report(results: list[dict[str, Any]]) -> str:
     lines.append(f"### 한국어 문서 분류 품질 벤치마크 (샘플 {total_count}건)")
     lines.append("")
     lines.append(
-        "| 모드 | 자동 이동 정밀도 | 잘못 옮긴 건수 | 정분류율 | 확인필요 (보류) | 평균 분류 시간 |"
+        "| 모드 | 자동 이동 정밀도 | 잘못 옮긴 건수 | 추천 정밀도 (추천 건수) | 정분류율 | 확인필요 (보류) | 평균 분류 시간 |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
     for r in results:
         if not r.get("available"):
-            lines.append(f"| **{_mode_label(r)}** | 미실행 | - | - | - | {r.get('error', '')} |")
+            lines.append(f"| **{_mode_label(r)}** | 미실행 | - | - | - | - | {r.get('error', '')} |")
             continue
+        auto_str = _fmt_ratio(r["auto_precision_pct"], r["auto_correct"], r["auto_moved"])
+        rec_str = _fmt_ratio(
+            r["recommend_precision_pct"], r["recommended_correct"], r["recommended_count"]
+        )
         lines.append(
             f"| **{_mode_label(r)}** "
-            f"| **{r['auto_precision_pct']}%** ({r['auto_correct']}/{r['auto_moved']}) "
+            f"| {auto_str} "
             f"| **{r['misrouted']}건** ({r['misroute_pct']}%) "
+            f"| {rec_str} "
             f"| {r['accuracy_pct']}% ({r['correct']}/{r['total']}) "
             f"| {r['unsorted_pct']}% ({r['unsorted_total']}/{r['total']}, 보류 {r['deferred']}건) "
             f"| {r['avg_ms']} ms/건 |"
@@ -533,11 +570,17 @@ def format_markdown_report(results: list[dict[str, Any]]) -> str:
             continue
         label = _mode_label(r)
         if lite_base is not None and r["mode"] != "lite":
-            def_delta = lite_base["deferred"] - r["deferred"]
-            mis_delta = r["misrouted"] - lite_base["misrouted"]
-            lines.append(
-                f"- **{label} vs Lite:** 보류 감소 **{def_delta:+d}건**, 잘못 옮긴 건수 변화 **{mis_delta:+d}건**"
-            )
+            if r["mode"] == "embedding":
+                lines.append(
+                    f"- **{label} vs Lite:** 추천 채택 **{r['recommended_count']}건** "
+                    f"(정추천 {r['recommended_correct']}건, 오추천 {r['recommended_misrouted']}건)"
+                )
+            else:
+                def_delta = lite_base["deferred"] - r["deferred"]
+                mis_delta = r["misrouted"] - lite_base["misrouted"]
+                lines.append(
+                    f"- **{label} vs Lite:** 보류 감소 **{def_delta:+d}건**, 잘못 옮긴 건수 변화 **{mis_delta:+d}건**"
+                )
         if r["mode"] == "embedding" and r.get("embed_calls"):
             lines.append(
                 f"- **{label} 호출 시간:** 총 {r['embed_calls']}회 (`/api/embed`), "
@@ -546,7 +589,12 @@ def format_markdown_report(results: list[dict[str, Any]]) -> str:
             )
         if r.get("confusion_pairs"):
             pairs_str = ", ".join(f"{pair} ({cnt}건)" for pair, cnt in r["confusion_pairs"])
-            lines.append(f"- **{label} 혼동 폴더 쌍:** {pairs_str}")
+            lines.append(f"- **{label} 자동 이동 혼동 폴더 쌍:** {pairs_str}")
+        if r.get("recommend_confusion_pairs"):
+            rec_pairs_str = ", ".join(
+                f"{pair} ({cnt}건)" for pair, cnt in r["recommend_confusion_pairs"]
+            )
+            lines.append(f"- **{label} 오추천 혼동 폴더 쌍:** {rec_pairs_str}")
         misses = [rec for rec in r["records"] if rec["outcome"] != "correct"]
         if misses:
             lines.append("")

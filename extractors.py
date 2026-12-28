@@ -67,7 +67,12 @@ def extract_text(
 
 
 def _clean_whitespace(text: str) -> str:
-    return " ".join(text.replace("\x00", " ").split())
+    cleaned_lines: list[str] = []
+    for raw_line in text.replace("\x00", " ").splitlines():
+        line = " ".join(raw_line.split())
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
 
 
 def _extract_plain_text(path: Path, max_chars: int) -> str:
