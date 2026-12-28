@@ -428,6 +428,53 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         assert not list(exdev_watch.glob("*_복구*"))
         assert organizer._read_history_entries(exdev_hist) == []
 
+        # 크래시 회귀 테스트 5: 이동 직후 committed 전 강제 종료 + 원래 경로에 같은 이름의 새 파일 생성 후 Undo
+        redl_dir = tmp_path / "crash_redownload"
+        redl_watch = redl_dir / "Downloads"
+        redl_target = redl_dir / "Sorted"
+        redl_watch.mkdir(parents=True)
+        redl_cfg = dict(base_cfg)
+        redl_cfg["watch_dir"] = str(redl_watch)
+        redl_cfg["target_root"] = str(redl_target)
+        redl_cfg_path = redl_dir / "config.yaml"
+        redl_cfg_path.write_text(_yaml.safe_dump(redl_cfg, allow_unicode=True), encoding="utf-8")
+        redl_hist = redl_dir / organizer.HISTORY_FILENAME
+        redl_log = redl_dir / organizer.LOG_FILENAME
+
+        redl_src = redl_watch / "견적서_재다운로드.txt"
+        redl_src.write_text("PREVIOUS_IMPORTANT_FILE_V1", encoding="utf-8")
+
+        kill_before_commit_code = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+            "import organizer\n"
+            "orig_update = organizer._update_history_status\n"
+            "def kill_on_commit(h, op_id, new_status, **kwargs):\n"
+            "    if new_status == 'committed':\n"
+            "        os._exit(137)\n"
+            "    return orig_update(h, op_id, new_status, **kwargs)\n"
+            "organizer._update_history_status = kill_on_commit\n"
+            f"cfg = organizer.load_config(Path({str(redl_cfg_path)!r}))\n"
+            f"hist = Path({str(redl_hist)!r})\n"
+            f"logp = Path({str(redl_log)!r})\n"
+            "clf = organizer.HybridClassifier(cfg, force_no_ai=True, log_path=logp)\n"
+            f"organizer.process_file(Path({str(redl_src)!r}), cfg, clf, hist, 'b-redl', False, False, logp)\n"
+        )
+        child2 = subprocess.run([sys.executable, "-X", "utf8", "-c", kill_before_commit_code], timeout=15)
+        assert child2.returncode == 137
+        assert not redl_src.exists(), "이전 파일은 정리 폴더로 이동 완료된 상태여야 함"
+
+        # 같은 이름으로 내용이 다른 새 파일 다운로드 시뮬레이션
+        redl_src.write_text("NEWLY_DOWNLOADED_FILE_V2", encoding="utf-8")
+
+        # Undo 실행: 이전 파일을 삭제하지 않고 _복구 이름으로 두 파일 모두 보존해야 함
+        organizer.run_undo(redl_hist, undo_all=False, log_path=redl_log)
+        assert redl_src.read_text(encoding="utf-8") == "NEWLY_DOWNLOADED_FILE_V2", "새 파일 보존"
+        redl_restored = redl_watch / "견적서_재다운로드_복구.txt"
+        assert redl_restored.exists(), "이전 파일이 삭제되지 않고 _복구로 보존되어야 함"
+        assert redl_restored.read_text(encoding="utf-8") == "PREVIOUS_IMPORTANT_FILE_V1"
+
 
 def _find_korean_font() -> str | None:
     candidates = [

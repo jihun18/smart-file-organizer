@@ -766,7 +766,7 @@ def _safe_move_no_overwrite(
 
 
 def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
-    """강제 종료로 남은 'pending' 이력을 SHA-256 검증으로 실제 디스크 상태와 대조해 정리합니다."""
+    """강제 종료로 남은 'pending' 이력을 src·dst 양쪽 SHA-256 검증으로 안전하게 정리합니다."""
     with _acquire_state_lock(history_path):
         if not history_path.exists():
             return 0
@@ -781,33 +781,53 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                 src = Path(rec.get("src", ""))
                 dst = Path(rec.get("dst", ""))
                 expected_sha = rec.get("src_sha256")
+                src_exists = src.exists()
+                dst_exists = dst.exists()
 
-                if dst.exists() and not src.exists():
-                    # 목적지 파일이 실제로 이 작업의 완전한 원본과 일치할 때만 committed 승격
-                    dst_sha = _sha256_file(dst) if expected_sha else None
-                    if not expected_sha or dst_sha == expected_sha:
+                if expected_sha:
+                    dst_match = dst_exists and (_sha256_file(dst) == expected_sha)
+                    src_match = src_exists and (_sha256_file(src) == expected_sha)
+
+                    if dst_match and not src_match:
+                        # 원본이 없거나, 원래 경로에 다른 새 파일이 생긴 경우:
+                        # dst가 이전 원본의 유일한 사본이므로 반드시 committed로 확정해 보존
                         rec["status"] = "committed"
                         reconciled.append(rec)
                         fixed += 1
                         log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
+                    elif dst_match and src_match:
+                        # os.link 직후 unlink 전 종료: src에 동일한 완전 사본이 검증되었을 때만 중복 dst 정리
+                        try:
+                            dst.unlink()
+                        except OSError:
+                            pass
+                        fixed += 1
+                        log_message(f"[이력정리] 중복 링크 정리 후 잔여 기록 제거: {src.name}", log_path)
+                    elif src_exists:
+                        # 이동 전 종료(dst 없거나 다른 파일): dst는 절대 건드리지 않고 잔여 pending만 제거
+                        fixed += 1
+                        log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
                     else:
-                        # 목적지 파일이 다른 파일이거나 미완성 파일 -> 절대 복구 대상으로 승격하지 않음
                         fixed += 1
                         log_message(
                             f"[이력제외] 목적지 파일 해시 불일치로 미확정 기록 제외: {dst.name}",
                             log_path,
                         )
-                elif src.exists():
-                    # 원본이 아직 남아 있음(이동 전 종료 또는 링크 후 unlink 전 종료)
-                    if dst.exists() and expected_sha and _sha256_file(dst) == expected_sha:
-                        try:
-                            dst.unlink()
-                        except OSError:
-                            pass
-                    fixed += 1
-                    log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
                 else:
-                    fixed += 1
+                    # 해시가 없는 구형 pending 기록: 소유권이 불명확하면 파일 삭제 없이 보존
+                    if dst_exists and not src_exists:
+                        rec["status"] = "committed"
+                        reconciled.append(rec)
+                        fixed += 1
+                        log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
+                    elif dst_exists and src_exists:
+                        rec["status"] = "committed"
+                        reconciled.append(rec)
+                        fixed += 1
+                        log_message(f"[이력보존] 소유 확인 불가로 미확정 기록 보존: {dst.name}", log_path)
+                    else:
+                        fixed += 1
+                        log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
             else:
                 reconciled.append(rec)
 
