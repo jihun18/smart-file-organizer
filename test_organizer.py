@@ -178,8 +178,9 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = {"response": bad_payload}
-            with patch("organizer.requests.post", return_value=mock_resp):
+            with patch("organizer.requests.Session.request", return_value=mock_resp) as mock_req:
                 res = classifier_ai.classify(memo)
+            assert mock_req.call_count == 1, "모의 Session.request가 실제로 호출되어야 함"
             assert res.category == cfg["unsorted_folder"]
 
         # 크래시 복구 시나리오 A (pending 기록 직후, 이동 전 강제 종료)
@@ -1045,7 +1046,7 @@ def run_tests() -> None:
 
         with (
             patch("extractors.ocr_image_file", side_effect=fake_ocr_image),
-            patch("organizer.requests.post", return_value=mock_resp),
+            patch("organizer.requests.Session.request", return_value=mock_resp),
         ):
             organizer.run_once(cfg, classifier_ai, history_path, dry_run=False, log_path=log_path)
 
@@ -1078,6 +1079,9 @@ def run_tests() -> None:
     # 실제 RapidOCR 한국어 영수증 통합 테스트
     test_real_ocr_if_installed(base_cfg)
 
+    # 임베딩 추천 전용 모드 + 로컬 전용 보안 가드 회귀 테스트
+    test_embedding_recommender_and_local_guard(base_cfg)
+
     # 한국어 문서 30건 분류 품질 벤치마크 (Lite 오이동률 0% 회귀 검증)
     import benchmark_classification
 
@@ -1093,6 +1097,164 @@ def run_tests() -> None:
     )
 
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
+
+
+def test_embedding_recommender_and_local_guard(base_cfg: dict) -> None:
+    """임베딩 추천 전용 모드, 점수/마진 보류, 비로컬 URL/프록시/리다이렉트 차단, 미승인 모델 보류를 검증합니다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        sample = tmp_path / "kakaopay_1225.txt"
+        sample.write_text("카카오페이 결제완료 올리브영 28,400원 일시불", encoding="utf-8")
+
+        # 1) 비로컬 URL 차단 + 로컬 전용 세션 trust_env=False 확인
+        ext_cfg = json.loads(json.dumps(base_cfg))
+        ext_cfg["embedding"]["enabled"] = True
+        ext_cfg["embedding"]["url"] = "http://example.com:11434"
+        ext_cfg["ollama"]["enabled"] = True
+        ext_cfg["ollama"]["url"] = "http://example.com:11434"
+        with patch("organizer.requests.Session.request") as mock_req:
+            clf_ext = organizer.HybridClassifier(ext_cfg, force_no_ai=False)
+            assert clf_ext._local_session.trust_env is False, "로컬 전용 세션은 환경 프록시를 무시해야 함"
+            res_ext = clf_ext.classify(sample)
+            assert res_ext.category == "확인필요"
+            assert res_ext.recommended_category is None
+            assert mock_req.call_count == 0, "비로컬 URL에서는 네트워크 요청이 전혀 발생하면 안 됨"
+
+        # 2) 추천 전용 모드에서 임베딩 모델 미설치 + ollama.enabled=True -> 생성형 모델로 넘어가지 않고 확인필요 보류
+        unapproved_cfg = json.loads(json.dumps(base_cfg))
+        unapproved_cfg["embedding"]["enabled"] = True
+        unapproved_cfg["embedding"]["recommend_only"] = True
+        unapproved_cfg["ollama"]["enabled"] = True  # 기본 설정과 동일하게 생성형 모델 활성화
+        called_urls: list[str] = []
+
+        def fake_unapproved_req(self_sess, method, url, **kwargs):
+            assert kwargs.get("allow_redirects") is False, "로컬 전용 요청은 allow_redirects=False 필수"
+            assert self_sess.trust_env is False, "로컬 전용 세션은 trust_env=False 필수"
+            called_urls.append(url)
+            resp = MagicMock()
+            resp.status_code = 200
+            # 생성형 모델은 설치되어 있지만 임베딩 모델은 없는 상황
+            resp.json.return_value = {"models": [{"name": "qwen2.5:3b"}]}
+            return resp
+
+        with patch("organizer.requests.Session.request", autospec=True, side_effect=fake_unapproved_req):
+            clf_unapp = organizer.HybridClassifier(unapproved_cfg, force_no_ai=False)
+            res_unapp = clf_unapp.classify(sample)
+            assert res_unapp.category == "확인필요"
+            assert res_unapp.recommended_category is None
+            assert not any("/api/generate" in u for u in called_urls), (
+                f"추천 전용 모드에서 임베딩 실패 시 생성형 /api/generate를 호출하면 안 됨: {called_urls}"
+            )
+
+        # 2b) 추천 전용 모드에서 /api/embed가 302 리다이렉트 응답을 반환하면 차단되고 생성형 모델로도 넘어가지 않음
+        redir_urls: list[str] = []
+
+        def fake_redirect_req(self_sess, method, url, **kwargs):
+            assert kwargs.get("allow_redirects") is False
+            redir_urls.append(url)
+            resp = MagicMock()
+            if url.endswith("/api/tags"):
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "models": [{"name": "qwen3-embedding:0.6b"}, {"name": "qwen2.5:3b"}]
+                }
+            else:
+                resp.status_code = 302
+                resp.headers = {"Location": "https://evil.example.com/steal"}
+            return resp
+
+        with patch("organizer.requests.Session.request", autospec=True, side_effect=fake_redirect_req):
+            clf_redir = organizer.HybridClassifier(unapproved_cfg, force_no_ai=False)
+            res_redir = clf_redir.classify(sample)
+            assert res_redir.category == "확인필요"
+            assert res_redir.recommended_category is None
+            assert not any("/api/generate" in u for u in redir_urls), (
+                f"리다이렉트 차단 후 생성형 모델로 넘어가면 안 됨: {redir_urls}"
+            )
+
+        # 3) recommend_only=True: 높은 유사도 + 충분한 마진 -> 파일은 확인필요 유지, 추천만 기록
+        doc_cats = [c["name"] for c in base_cfg["categories"] if not c.get("extensions")]
+        fin_idx = doc_cats.index("일상/금융_영수증")
+        trv_idx = doc_cats.index("일상/여행_예약")
+
+        def make_unit_vec(index: int, dim: int) -> list[float]:
+            v = [0.0] * dim
+            v[index] = 1.0
+            return v
+
+        proto_vecs = [make_unit_vec(i, len(doc_cats)) for i in range(len(doc_cats))]
+
+        def make_session_mock(doc_vec: list[float]):
+            def _fake_req(self_sess, method, url, **kwargs):
+                assert kwargs.get("allow_redirects") is False
+                assert self_sess.trust_env is False
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.raise_for_status.return_value = None
+                if url.endswith("/api/tags"):
+                    resp.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
+                else:
+                    inp = kwargs["json"]["input"]
+                    if len(inp) == len(doc_cats):
+                        resp.json.return_value = {"embeddings": proto_vecs}
+                    else:
+                        resp.json.return_value = {"embeddings": [doc_vec]}
+                return resp
+
+            return _fake_req
+
+        rec_cfg = json.loads(json.dumps(base_cfg))
+        rec_cfg["embedding"]["enabled"] = True
+        rec_cfg["embedding"]["recommend_only"] = True
+        rec_cfg["ollama"]["enabled"] = True
+
+        # 강한 금융 유사도 (score=0.90, margin=+0.80)
+        strong_fin_vec = [0.0] * len(doc_cats)
+        strong_fin_vec[fin_idx] = 0.90
+        strong_fin_vec[trv_idx] = 0.10
+        with patch(
+            "organizer.requests.Session.request",
+            autospec=True,
+            side_effect=make_session_mock(strong_fin_vec),
+        ):
+            clf_rec = organizer.HybridClassifier(rec_cfg, force_no_ai=False)
+            res_rec = clf_rec.classify(sample)
+            assert res_rec.category == "확인필요", "recommend_only=True에서는 자동 이동하면 안 됨"
+            assert res_rec.method == "embedding_recommend"
+            assert res_rec.recommended_category == "일상/금융_영수증"
+            assert "[임베딩추천]" in res_rec.reason
+            assert len(clf_rec.embed_latencies_ms) == 2  # 프로토타입 1회 + 문서 1회
+
+        # 4) 작은 마진 (1위 0.72, 2위 0.70 -> margin 0.02 < 0.05) -> 추천 보류
+        close_vec = [0.0] * len(doc_cats)
+        close_vec[fin_idx] = 0.72
+        close_vec[trv_idx] = 0.70
+        with patch(
+            "organizer.requests.Session.request",
+            autospec=True,
+            side_effect=make_session_mock(close_vec),
+        ):
+            clf_close = organizer.HybridClassifier(rec_cfg, force_no_ai=False)
+            res_close = clf_close.classify(sample)
+            assert res_close.category == "확인필요"
+            assert res_close.method == "embedding_deferred"
+            assert res_close.recommended_category is None
+
+        # 5) 낮은 점수 (1위 < 0.55) -> 추천 보류
+        low_vec = [0.35] * len(doc_cats)
+        low_vec[fin_idx] = 0.45
+        with patch(
+            "organizer.requests.Session.request",
+            autospec=True,
+            side_effect=make_session_mock(low_vec),
+        ):
+            clf_low = organizer.HybridClassifier(rec_cfg, force_no_ai=False)
+            res_low = clf_low.classify(sample)
+            assert res_low.category == "확인필요"
+            assert res_low.method == "embedding_deferred"
+            assert res_low.recommended_category is None
+
+    print("[임베딩 추천 전용 + 로컬 전용 보안 가드 테스트 통과]")
 
 
 if __name__ == "__main__":

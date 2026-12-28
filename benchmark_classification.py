@@ -337,28 +337,65 @@ def _materialize_case(case: BenchmarkCase, base_dir: Path) -> Path:
     return path
 
 
+def _load_external_cases(dataset_path: Path) -> list[BenchmarkCase]:
+    raw = json.loads(dataset_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("데이터셋 JSON은 객체 배열이어야 합니다.")
+    loaded: list[BenchmarkCase] = []
+    for idx, item in enumerate(raw, 1):
+        loaded.append(
+            BenchmarkCase(
+                case_id=str(item.get("id", f"E{idx:02d}")),
+                filename=str(item["filename"]),
+                file_type=str(item.get("file_type", "txt")),
+                content=str(item.get("content", "")),
+                expected=str(item["expected"]),
+                group=str(item.get("group", "외부표본")),
+                note=str(item.get("note", "")),
+            )
+        )
+    return loaded
+
+
 def evaluate_mode(
     cfg: dict[str, Any],
     mode: str,
     cases: list[BenchmarkCase] = BENCHMARK_CASES,
 ) -> dict[str, Any]:
-    """지정한 모드('lite' 또는 'ollama')로 전체 샘플셋을 평가합니다."""
+    """지정한 모드('lite', 'embedding', 'ollama')로 전체 샘플셋을 평가합니다."""
+    run_cfg = json.loads(json.dumps(cfg))
     force_no_ai = mode == "lite"
-    classifier = organizer.HybridClassifier(cfg, force_no_ai=force_no_ai, log_path=None)
+    if mode == "embedding":
+        run_cfg.setdefault("embedding", {})["enabled"] = True
+        run_cfg["embedding"]["recommend_only"] = True
+        run_cfg.setdefault("ollama", {})["enabled"] = False
+    elif mode == "ollama":
+        run_cfg.setdefault("embedding", {})["enabled"] = False
+        run_cfg.setdefault("ollama", {})["enabled"] = True
 
-    ollama_available = False
-    ollama_model = None
-    if mode == "ollama":
-        ollama_available = classifier.check_ollama()
-        ollama_model = cfg.get("ollama", {}).get("model")
-        if not ollama_available:
+    classifier = organizer.HybridClassifier(run_cfg, force_no_ai=force_no_ai, log_path=None)
+
+    model_label = "rules-only"
+    if mode == "embedding":
+        model_label = str(run_cfg.get("embedding", {}).get("model", "qwen3-embedding:0.6b"))
+        if not classifier.check_embedding():
             return {
                 "mode": mode,
                 "available": False,
-                "error": "Ollama 서버가 실행 중이 아니거나 설치된 모델이 없습니다.",
+                "model": model_label,
+                "error": f"승인된 로컬 임베딩 모델({model_label})이 준비되지 않았습니다.",
+            }
+    elif mode == "ollama":
+        model_label = str(run_cfg.get("ollama", {}).get("model", "qwen2.5:3b"))
+        if not classifier.check_ollama():
+            return {
+                "mode": mode,
+                "available": False,
+                "model": model_label,
+                "error": f"승인된 로컬 모델({model_label})이 실행 중이 아니거나 설치되지 않았습니다.",
             }
 
-    unsorted_name = cfg.get("unsorted_folder", "확인필요")
+    unsorted_name = run_cfg.get("unsorted_folder", "확인필요")
     records: list[dict[str, Any]] = []
     correct = 0
     misrouted = 0
@@ -375,7 +412,12 @@ def evaluate_mode(
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             total_ms += elapsed_ms
 
-            predicted = res.category
+            # embedding recommend_only 모드에서는 실제 파일은 확인필요에 남고 recommended_category로 품질을 평가
+            predicted = (
+                res.recommended_category
+                if mode == "embedding" and res.recommended_category
+                else res.category
+            )
             is_unsorted = predicted == unsorted_name
             if is_unsorted:
                 unsorted_total += 1
@@ -397,6 +439,10 @@ def evaluate_mode(
                     "group": case.group,
                     "expected": case.expected,
                     "predicted": predicted,
+                    "actual_category": res.category,
+                    "recommended_category": res.recommended_category,
+                    "embedding_score": res.embedding_score,
+                    "embedding_margin": res.embedding_margin,
                     "method": res.method,
                     "outcome": outcome,
                     "elapsed_ms": round(elapsed_ms, 2),
@@ -406,10 +452,18 @@ def evaluate_mode(
             )
 
     total = len(cases)
+    embed_latencies = classifier.embed_latencies_ms
+    first_embed_ms = round(embed_latencies[0], 2) if embed_latencies else None
+    subsequent_embed_avg_ms = (
+        round(sum(embed_latencies[1:]) / len(embed_latencies[1:]), 2)
+        if len(embed_latencies) > 1
+        else None
+    )
+
     return {
         "mode": mode,
         "available": True,
-        "model": ollama_model if mode == "ollama" else "rules-only",
+        "model": model_label,
         "total": total,
         "correct": correct,
         "misrouted": misrouted,
@@ -420,25 +474,36 @@ def evaluate_mode(
         "unsorted_pct": round((unsorted_total / total) * 100.0, 1) if total else 0.0,
         "deferred_pct": round((deferred / total) * 100.0, 1) if total else 0.0,
         "avg_ms": round(total_ms / total, 2) if total else 0.0,
+        "embed_calls": len(embed_latencies),
+        "first_embed_ms": first_embed_ms,
+        "subsequent_embed_avg_ms": subsequent_embed_avg_ms,
         "records": records,
     }
 
 
+def _mode_label(r: dict[str, Any]) -> str:
+    if r["mode"] == "lite":
+        return "Lite (규칙 전용)"
+    if r["mode"] == "embedding":
+        return f"규칙 + 임베딩 추천 ({r.get('model')})"
+    return f"규칙 + Ollama ({r.get('model')})"
+
+
 def format_markdown_report(results: list[dict[str, Any]]) -> str:
+    total_count = next((r.get("total", 0) for r in results if r.get("available")), len(BENCHMARK_CASES))
     lines: list[str] = []
-    lines.append("### 한국어 문서 분류 품질 벤치마크 (샘플 30건)")
+    lines.append(f"### 한국어 문서 분류 품질 벤치마크 (샘플 {total_count}건)")
     lines.append("")
     lines.append(
-        "| 모드 | 정분류율 | 오이동률 (잘못된 폴더) | 확인필요 비율 (그중 보류) | 평균 처리 시간 |"
+        "| 모드 | 정분류율 | 잘못된 폴더 판정 | 확인필요 비율 (그중 보류) | 평균 분류 시간 |"
     )
     lines.append("| :--- | :---: | :---: | :---: | :---: |")
     for r in results:
         if not r.get("available"):
-            lines.append(f"| **{r['mode']}** | 미실행 | - | - | {r.get('error', '')} |")
+            lines.append(f"| **{_mode_label(r)}** | 미실행 | - | - | {r.get('error', '')} |")
             continue
-        label = "Lite (규칙 전용)" if r["mode"] == "lite" else f"Ollama ({r.get('model')})"
         lines.append(
-            f"| **{label}** | **{r['accuracy_pct']}%** ({r['correct']}/{r['total']}) "
+            f"| **{_mode_label(r)}** | **{r['accuracy_pct']}%** ({r['correct']}/{r['total']}) "
             f"| **{r['misroute_pct']}%** ({r['misrouted']}/{r['total']}) "
             f"| {r['unsorted_pct']}% ({r['unsorted_total']}/{r['total']}, 보류 {r['deferred']}건) "
             f"| {r['avg_ms']} ms/건 |"
@@ -448,12 +513,19 @@ def format_markdown_report(results: list[dict[str, Any]]) -> str:
     for r in results:
         if not r.get("available"):
             continue
-        label = "Lite (규칙 전용)" if r["mode"] == "lite" else f"Ollama ({r.get('model')})"
+        label = _mode_label(r)
+        if r["mode"] == "embedding" and r.get("embed_calls"):
+            lines.append(
+                f"- **{label} 호출 시간:** 총 {r['embed_calls']}회 (`/api/embed`), "
+                f"첫 호출 {r['first_embed_ms']} ms, "
+                f"후속 호출 평균 {r['subsequent_embed_avg_ms']} ms"
+            )
+            lines.append("")
         misses = [rec for rec in r["records"] if rec["outcome"] != "correct"]
         if misses:
             lines.append(f"#### {label} 미일치/보류 상세 ({len(misses)}건)")
             for rec in misses:
-                tag = "오이동" if rec["outcome"] == "misrouted" else "확인필요 보류"
+                tag = "오분류" if rec["outcome"] == "misrouted" else "확인필요 보류"
                 lines.append(
                     f"- `[{rec['id']}]` **{rec['filename']}** ({tag}): "
                     f"기대 `{rec['expected']}` → 결과 `{rec['predicted']}` ({rec['reason']})"
@@ -466,15 +538,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="한국어 문서 분류 품질 벤치마크")
     parser.add_argument(
         "--mode",
-        choices=["lite", "ollama", "both"],
+        choices=["lite", "embedding", "ollama", "both", "all"],
         default="both",
-        help="평가 모드 (lite: 규칙 전용, ollama: 로컬 AI 포함, both: 둘 다 비교)",
+        help="평가 모드 (lite, embedding, ollama, both=lite+ollama, all=lite+embedding+ollama)",
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=Path(__file__).parent / "config.yaml",
         help="설정 파일 경로",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=None,
+        help="외부 승인 표본 JSON 파일 경로 (미지정 시 기본 30건 합성 회귀셋 사용)",
     )
     parser.add_argument(
         "--json",
@@ -491,8 +569,14 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = organizer.load_config(args.config)
-    modes = ["lite", "ollama"] if args.mode == "both" else [args.mode]
-    results = [evaluate_mode(cfg, m) for m in modes]
+    cases = _load_external_cases(args.dataset) if args.dataset else BENCHMARK_CASES
+    if args.mode == "both":
+        modes = ["lite", "ollama"]
+    elif args.mode == "all":
+        modes = ["lite", "embedding", "ollama"]
+    else:
+        modes = [args.mode]
+    results = [evaluate_mode(cfg, m, cases=cases) for m in modes]
 
     if args.json_out:
         args.json_out.write_text(
@@ -501,7 +585,7 @@ def main() -> int:
         )
 
     print(format_markdown_report(results))
-    if args.mode == "ollama" and not results[0].get("available"):
+    if args.mode in {"ollama", "embedding"} and not results[0].get("available"):
         return 1
     return 0
 
