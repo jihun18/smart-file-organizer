@@ -11,6 +11,9 @@ settle_seconds: 2.5
 # 날짜 접두사 붙이기 (예: 2026-12-28_견적서.pdf)
 rename_with_date: true
 
+# 파일명의 군더더기 자동 정돈 ("- 복사본", "(1)", "- Copy" 등 제거)
+clean_filename_clutter: true
+
 # 정리하지 않고 무시할 확장자 및 파일명 접두사
 ignore_extensions:
   - ".tmp"
@@ -24,6 +27,24 @@ ignore_extensions:
 ignore_prefixes:
   - "~$"
   - "."
+
+# 로컬 OCR 설정 (스캔 PDF 및 영수증 사진 글자 읽기 - 완전 무료·오프라인)
+ocr:
+  enabled: true
+  # 스캔된 PDF(텍스트가 없는 PDF)에 OCR 적용 여부
+  scanned_pdf: true
+  # 이미지 파일(영수증 사진 등)에 OCR을 적용해 문서/영수증으로 분류할지 여부
+  images: true
+  max_pdf_pages: 2
+
+# 영수증·명세서 가계부 CSV 자동 기록 (엑셀에서 한글 안 깨지는 UTF-8 BOM 형식)
+receipt_ledger:
+  enabled: true
+  # target_root 안에 생성될 CSV 파일명
+  csv_filename: "가계부_영수증.csv"
+  # 이 카테고리로 분류된 파일의 날짜·금액을 자동 기록
+  categories:
+    - "일상/금융_영수증"
 
 # 로컬 AI (Ollama) 설정 - 미설치/미실행 상태면 자동으로 규칙 기반 모드로 동작합니다.
 ollama:

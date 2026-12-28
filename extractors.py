@@ -8,6 +8,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from ocr import IMAGE_EXTENSIONS, ocr_image_file, ocr_scanned_pdf
+
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".log", ".json"}
 DOCUMENT_EXTENSIONS = {
     ".pdf",
@@ -20,12 +22,22 @@ DOCUMENT_EXTENSIONS = {
 }
 
 
-def extract_text(path: Path, max_chars: int = 1500) -> str:
+def extract_text(
+    path: Path,
+    max_chars: int = 1500,
+    ocr_scanned_pdf_enabled: bool = False,
+    ocr_images_enabled: bool = False,
+    ocr_pdf_pages: int = 2,
+) -> str:
     """파일 확장자에 맞는 추출기로 최대 max_chars 글자의 텍스트를 반환합니다."""
     ext = path.suffix.lower()
     try:
         if ext == ".pdf":
             text = _extract_pdf(path, max_chars)
+            if ocr_scanned_pdf_enabled and len(_clean_whitespace(text)) < 30:
+                ocr_txt = ocr_scanned_pdf(path, max_pages=ocr_pdf_pages, max_chars=max_chars)
+                if ocr_txt:
+                    text = ocr_txt
         elif ext == ".docx":
             text = _extract_docx(path, max_chars)
         elif ext == ".pptx":
@@ -38,6 +50,8 @@ def extract_text(path: Path, max_chars: int = 1500) -> str:
             text = _extract_hwp(path, max_chars)
         elif ext in TEXT_EXTENSIONS:
             text = _extract_plain_text(path, max_chars)
+        elif ext in IMAGE_EXTENSIONS and ocr_images_enabled:
+            text = ocr_image_file(path, max_chars=max_chars)
         else:
             return ""
     except Exception:
