@@ -765,8 +765,15 @@ def _safe_move_no_overwrite(
     raise OSError(f"충돌 없는 이동 경로를 찾을 수 없습니다: {desired_dst}")
 
 
+def _is_same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(str(a), str(b))
+    except OSError:
+        return False
+
+
 def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
-    """강제 종료로 남은 'pending' 이력을 src·dst 양쪽 SHA-256 검증으로 안전하게 정리합니다."""
+    """강제 종료로 남은 'pending' 이력을 src·dst 해시 및 samefile 검증으로 안전하게 정리합니다."""
     with _acquire_state_lock(history_path):
         if not history_path.exists():
             return 0
@@ -789,22 +796,31 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                     src_match = src_exists and (_sha256_file(src) == expected_sha)
 
                     if dst_match and not src_match:
-                        # 원본이 없거나, 원래 경로에 다른 새 파일이 생긴 경우:
-                        # dst가 이전 원본의 유일한 사본이므로 반드시 committed로 확정해 보존
+                        # 원본이 없거나 원래 경로에 다른 새 파일이 생긴 경우:
+                        # dst가 이전 원본의 유일한 사본이므로 committed로 확정해 보존
                         rec["status"] = "committed"
                         reconciled.append(rec)
                         fixed += 1
                         log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
                     elif dst_match and src_match:
-                        # os.link 직후 unlink 전 종료: src에 동일한 완전 사본이 검증되었을 때만 중복 dst 정리
-                        try:
-                            dst.unlink()
-                        except OSError:
-                            pass
-                        fixed += 1
-                        log_message(f"[이력정리] 중복 링크 정리 후 잔여 기록 제거: {src.name}", log_path)
+                        if _is_same_file(src, dst):
+                            # 두 경로가 실제로 같은 파일(하드 링크)임이 증명된 경우에만 중복 링크 정리
+                            try:
+                                dst.unlink()
+                            except OSError:
+                                pass
+                            fixed += 1
+                            log_message(f"[이력정리] 하드 링크 정리 후 잔여 기록 제거: {src.name}", log_path)
+                        else:
+                            # 내용이 같더라도 별개의 독립 파일이면 절대 삭제하지 않고 확인 필요로 보존
+                            rec["status"] = "needs_review"
+                            reconciled.append(rec)
+                            fixed += 1
+                            log_message(
+                                f"[이력보존] 동일 내용의 독립 파일이 존재해 자동 정리를 보류합니다: {dst.name}",
+                                log_path,
+                            )
                     elif src_exists:
-                        # 이동 전 종료(dst 없거나 다른 파일): dst는 절대 건드리지 않고 잔여 pending만 제거
                         fixed += 1
                         log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
                     else:
@@ -814,17 +830,15 @@ def reconcile_history(history_path: Path, log_path: Path | None = None) -> int:
                             log_path,
                         )
                 else:
-                    # 해시가 없는 구형 pending 기록: 소유권이 불명확하면 파일 삭제 없이 보존
-                    if dst_exists and not src_exists:
-                        rec["status"] = "committed"
+                    # 해시가 없는 pending 기록: 목적지 파일 소유를 증명할 수 없으므로 자동 Undo 대상에서 제외하고 보존
+                    if dst_exists:
+                        rec["status"] = "needs_review"
                         reconciled.append(rec)
                         fixed += 1
-                        log_message(f"[이력복구] 이동 완료된 미확정 기록 확정: {dst.name}", log_path)
-                    elif dst_exists and src_exists:
-                        rec["status"] = "committed"
-                        reconciled.append(rec)
-                        fixed += 1
-                        log_message(f"[이력보존] 소유 확인 불가로 미확정 기록 보존: {dst.name}", log_path)
+                        log_message(
+                            f"[이력보존] 해시 없는 미확정 기록은 자동 복구에서 제외하고 보존합니다: {dst.name}",
+                            log_path,
+                        )
                     else:
                         fixed += 1
                         log_message(f"[이력정리] 이동 전 중단된 잔여 기록 제거: {src.name}", log_path)
@@ -1124,17 +1138,28 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
         # 강제 종료로 남은 pending 이력을 먼저 실제 디스크 상태와 정합성 맞춤
         reconcile_history(history_path, log_path=log_path)
         entries = _read_history_entries(history_path)
-        if not entries:
-            log_message("되돌릴 이동 기록이 없습니다.", log_path)
+        undoable = [e for e in entries if e.get("status", "committed") == "committed"]
+        preserved_review = [e for e in entries if e.get("status", "committed") != "committed"]
+
+        if not undoable:
+            if preserved_review:
+                log_message(
+                    f"자동 되돌리기 가능한 기록이 없습니다. (소유 확인이 필요한 보류 기록 {len(preserved_review)}건은 이력에 보존됨)",
+                    log_path,
+                )
+            else:
+                log_message("되돌릴 이동 기록이 없습니다.", log_path)
             return 0
 
         if undo_all:
-            to_undo = list(reversed(entries))
-            remaining: list[dict[str, Any]] = []
+            to_undo = list(reversed(undoable))
+            remaining_undoable: list[dict[str, Any]] = []
         else:
-            last_batch = entries[-1]["batch_id"]
-            to_undo = [e for e in reversed(entries) if e["batch_id"] == last_batch]
-            remaining = [e for e in entries if e["batch_id"] != last_batch]
+            last_batch = undoable[-1]["batch_id"]
+            to_undo = [e for e in reversed(undoable) if e["batch_id"] == last_batch]
+            remaining_undoable = [e for e in undoable if e["batch_id"] != last_batch]
+
+        remaining = preserved_review + remaining_undoable
 
         restored = 0
         for entry in to_undo:

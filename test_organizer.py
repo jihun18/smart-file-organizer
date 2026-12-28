@@ -214,6 +214,7 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
                 "batch_id": "b-crash-b",
                 "src": str(crash_src_b.resolve()),
                 "dst": str(crash_dst_b.resolve()),
+                "src_sha256": organizer._sha256_file(crash_dst_b),
             },
         )
         organizer.run_undo(crash_hist, undo_all=False, log_path=log_path)
@@ -474,6 +475,89 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         redl_restored = redl_watch / "견적서_재다운로드_복구.txt"
         assert redl_restored.exists(), "이전 파일이 삭제되지 않고 _복구로 보존되어야 함"
         assert redl_restored.read_text(encoding="utf-8") == "PREVIOUS_IMPORTANT_FILE_V1"
+
+        # 크래시 회귀 테스트 6: 내용이 같은 독립 파일(not samefile)은 절대 삭제하지 않고 needs_review로 이력 보존
+        ind_dir = tmp_path / "independent_same_content"
+        ind_watch = ind_dir / "Downloads"
+        ind_dst_dir = ind_dir / "Sorted/업무/견적_계약"
+        ind_watch.mkdir(parents=True)
+        ind_dst_dir.mkdir(parents=True)
+        ind_hist = ind_dir / organizer.HISTORY_FILENAME
+        ind_log = ind_dir / organizer.LOG_FILENAME
+
+        ind_src = ind_watch / "견적서_동일내용.txt"
+        ind_dst = ind_dst_dir / "2026-12-28_견적서_동일내용.txt"
+        ind_src.write_text("IDENTICAL_CONTENT_BUT_SEPARATE_FILES", encoding="utf-8")
+        ind_dst.write_text("IDENTICAL_CONTENT_BUT_SEPARATE_FILES", encoding="utf-8")
+        assert not organizer._is_same_file(ind_src, ind_dst)
+
+        organizer.append_history(
+            ind_hist,
+            {
+                "op_id": "op-ind",
+                "status": "pending",
+                "batch_id": "b-ind",
+                "src": str(ind_src.resolve()),
+                "dst": str(ind_dst.resolve()),
+                "src_sha256": organizer._sha256_file(ind_src),
+            },
+        )
+        organizer.run_undo(ind_hist, undo_all=False, log_path=ind_log)
+        assert ind_src.exists() and ind_dst.exists(), "내용이 같은 독립 파일은 삭제되면 안 됨"
+        ind_entries = organizer._read_history_entries(ind_hist)
+        assert len(ind_entries) == 1 and ind_entries[0]["status"] == "needs_review"
+
+        # 실제 하드 링크(samefile == True)인 경우에만 중복 링크가 정리되어야 함
+        hl_hist = ind_dir / "hl_history.jsonl"
+        hl_src = ind_watch / "견적서_하드링크.txt"
+        hl_dst = ind_dst_dir / "2026-12-28_견적서_하드링크.txt"
+        hl_src.write_text("HARDLINK_PAIR_CONTENT", encoding="utf-8")
+        organizer.os.link(str(hl_src), str(hl_dst))
+        assert organizer._is_same_file(hl_src, hl_dst)
+        organizer.append_history(
+            hl_hist,
+            {
+                "op_id": "op-hl",
+                "status": "pending",
+                "batch_id": "b-hl",
+                "src": str(hl_src.resolve()),
+                "dst": str(hl_dst.resolve()),
+                "src_sha256": organizer._sha256_file(hl_src),
+            },
+        )
+        organizer.reconcile_history(hl_hist, log_path=ind_log)
+        assert hl_src.exists() and not hl_dst.exists(), "증명된 하드 링크만 정리되어야 함"
+        assert organizer._read_history_entries(hl_hist) == []
+
+        # 크래시 회귀 테스트 7: 해시 없는 pending 이력은 무관한 dst를 Undo로 옮기지 않고 needs_review로 보존
+        nohash_dir = tmp_path / "hashless_pending"
+        nohash_watch = nohash_dir / "Downloads"
+        nohash_dst_dir = nohash_dir / "Sorted/업무/견적_계약"
+        nohash_watch.mkdir(parents=True)
+        nohash_dst_dir.mkdir(parents=True)
+        nohash_hist = nohash_dir / organizer.HISTORY_FILENAME
+        nohash_log = nohash_dir / organizer.LOG_FILENAME
+
+        nohash_src = nohash_watch / "원본_다른파일.txt"
+        nohash_src.write_text("CURRENT_SRC_FILE", encoding="utf-8")
+        nohash_dst = nohash_dst_dir / "2026-12-28_무관한파일.txt"
+        nohash_dst.write_text("UNRELATED_DST_FILE", encoding="utf-8")
+
+        organizer.append_history(
+            nohash_hist,
+            {
+                "op_id": "op-nohash",
+                "status": "pending",
+                "batch_id": "b-nohash",
+                "src": str(nohash_src.resolve()),
+                "dst": str(nohash_dst.resolve()),
+            },
+        )
+        organizer.run_undo(nohash_hist, undo_all=False, log_path=nohash_log)
+        assert nohash_dst.exists() and nohash_dst.read_text(encoding="utf-8") == "UNRELATED_DST_FILE"
+        assert not list(nohash_watch.glob("*_복구*"))
+        nohash_entries = organizer._read_history_entries(nohash_hist)
+        assert len(nohash_entries) == 1 and nohash_entries[0]["status"] == "needs_review"
 
 
 def _find_korean_font() -> str | None:
