@@ -559,6 +559,78 @@ def test_p0_safety_and_p1_regressions(base_cfg: dict) -> None:
         nohash_entries = organizer._read_history_entries(nohash_hist)
         assert len(nohash_entries) == 1 and nohash_entries[0]["status"] == "needs_review"
 
+        # 크래시 회귀 테스트 8: 정리 폴더의 파일이 다른 파일로 교체되면 Undo가 그 파일을 옮기지 않고 이력 보존
+        rep_dir = tmp_path / "replaced_dst_undo"
+        rep_watch = rep_dir / "Downloads"
+        rep_target = rep_dir / "Sorted"
+        rep_watch.mkdir(parents=True)
+        rep_cfg = dict(base_cfg)
+        rep_cfg["watch_dir"] = str(rep_watch)
+        rep_cfg["target_root"] = str(rep_target)
+        rep_hist = rep_dir / organizer.HISTORY_FILENAME
+        rep_log = rep_dir / organizer.LOG_FILENAME
+        rep_clf = organizer.HybridClassifier(rep_cfg, force_no_ai=True, log_path=rep_log)
+
+        rep_src = rep_watch / "견적서_교체.txt"
+        rep_src.write_text("ORIGINAL_SORTED_CONTENT", encoding="utf-8")
+        rep_rec = organizer.process_file(
+            rep_src, rep_cfg, rep_clf, rep_hist, "b-rep", dry_run=False, log_path=rep_log
+        )
+        assert rep_rec is not None
+        rep_dst = Path(rep_rec["dst"])
+        rep_dst.rename(rep_dst.with_name("renamed_original.txt"))
+        rep_dst.write_text("DIFFERENT_REPLACED_FILE", encoding="utf-8")
+
+        organizer.run_undo(rep_hist, undo_all=False, log_path=rep_log)
+        assert rep_dst.exists() and rep_dst.read_text(encoding="utf-8") == "DIFFERENT_REPLACED_FILE"
+        assert not rep_src.exists(), "교체된 다른 파일이 다운로드 폴더로 이동되면 안 됨"
+        rep_entries = organizer._read_history_entries(rep_hist)
+        assert len(rep_entries) == 1 and rep_entries[0]["status"] == "needs_review"
+
+        # 크래시 회귀 테스트 9: 대체 경로(_2) 이력 갱신 시 PermissionError가 나면 이동 전에 중단해야 함
+        perm_dir = tmp_path / "perm_alt_candidate"
+        perm_watch = perm_dir / "Downloads"
+        perm_target = perm_dir / "Sorted"
+        perm_watch.mkdir(parents=True)
+        perm_cfg = dict(base_cfg)
+        perm_cfg["watch_dir"] = str(perm_watch)
+        perm_cfg["target_root"] = str(perm_target)
+        perm_hist = perm_dir / organizer.HISTORY_FILENAME
+        perm_log = perm_dir / organizer.LOG_FILENAME
+        perm_clf = organizer.HybridClassifier(perm_cfg, force_no_ai=True, log_path=perm_log)
+
+        perm_src = perm_watch / "견적서_권한오류.txt"
+        perm_src.write_text("MUST_NOT_MOVE_WITHOUT_HISTORY", encoding="utf-8")
+
+        orig_link3 = organizer.os.link
+        orig_write_entries = organizer._write_history_entries
+        perm_injected = {"done": False, "first_dst": None}
+
+        def inject_first_collision(s_str, d_str):
+            if not perm_injected["done"] and Path(d_str).name.endswith("견적서_권한오류.txt"):
+                perm_injected["done"] = True
+                perm_injected["first_dst"] = Path(d_str)
+                Path(d_str).write_text("EXISTING_FIRST_FILE", encoding="utf-8")
+            return orig_link3(s_str, d_str)
+
+        def fail_on_alt_dst(h_path, entries):
+            for e in entries:
+                if str(e.get("dst", "")).endswith("_2.txt"):
+                    raise PermissionError("Simulated PermissionError writing alternate dst")
+            return orig_write_entries(h_path, entries)
+
+        with (
+            patch("organizer.os.link", side_effect=inject_first_collision),
+            patch("organizer._write_history_entries", side_effect=fail_on_alt_dst),
+        ):
+            perm_res = organizer.process_file(
+                perm_src, perm_cfg, perm_clf, perm_hist, "b-perm", dry_run=False, log_path=perm_log
+            )
+        assert perm_res is None, "대체 경로 이력 갱신 실패 시 이동이 중단되어야 함"
+        assert perm_src.exists() and perm_src.read_text(encoding="utf-8") == "MUST_NOT_MOVE_WITHOUT_HISTORY"
+        assert not list((perm_target / "업무/견적_계약").glob("*_2.txt"))
+        assert perm_injected["first_dst"].read_text(encoding="utf-8") == "EXISTING_FIRST_FILE"
+
 
 def _find_korean_font() -> str | None:
     candidates = [

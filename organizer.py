@@ -626,6 +626,7 @@ def _update_history_status(
     new_status: str | None,
     fallback_record: dict[str, Any] | None = None,
     updated_dst: str | None = None,
+    raise_on_error: bool = False,
 ) -> None:
     """op_id에 해당하는 이력 상태를 갱신하거나(new_status='committed'), None이면 제거합니다."""
     try:
@@ -654,7 +655,8 @@ def _update_history_status(
         if changed:
             _write_history_entries(history_path, new_entries)
     except Exception:
-        pass
+        if raise_on_error:
+            raise
 
 
 def _iter_conflict_candidates(desired: Path, conflict_suffix: str) -> Iterator[tuple[Path, bool]]:
@@ -940,14 +942,15 @@ def process_file(
         def _sync_pending_candidate(cand: Path) -> None:
             cand_str = str(cand.resolve())
             if cand_str != last_recorded_dst[0]:
-                record["dst"] = cand_str
                 _update_history_status(
                     history_path,
                     op_id,
                     "pending",
                     fallback_record=record,
                     updated_dst=cand_str,
+                    raise_on_error=True,
                 )
+                record["dst"] = cand_str
                 last_recorded_dst[0] = cand_str
 
         try:
@@ -1166,6 +1169,18 @@ def run_undo(history_path: Path, undo_all: bool = False, log_path: Path | None =
             src = Path(entry["src"])
             dst = Path(entry["dst"])
             if dst.exists():
+                expected_sha = entry.get("src_sha256")
+                if expected_sha and _sha256_file(dst) != expected_sha:
+                    # 정리 폴더의 파일이 다른 파일로 교체된 경우: 이동하지 않고 파일과 이력을 모두 보존
+                    review_entry = dict(entry)
+                    review_entry["status"] = "needs_review"
+                    remaining.append(review_entry)
+                    log_message(
+                        f"[복구보류-해시불일치] 목적지 파일이 원본과 달라 이동을 보류하고 이력을 보존합니다: {dst.name}",
+                        log_path,
+                    )
+                    continue
+
                 # 이동 시점에 OS 원자적 충돌 검사로 덮어쓰기 차단 + 이동 전후 지문 억제 등록
                 restore_target, had_conflict = _safe_move_no_overwrite(
                     dst,
