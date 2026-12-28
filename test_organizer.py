@@ -1098,11 +1098,109 @@ def run_tests() -> None:
     assert bench_lite["total"] == 30
     assert bench_lite["misrouted"] == 0, f"Lite 벤치마크 오이동 발생: {bench_lite}"
     assert bench_lite["correct"] >= 24, f"Lite 벤치마크 정분류율 하락: {bench_lite}"
+    assert bench_lite["auto_precision_pct"] == 100.0
     print(
-        f"[분류 품질 벤치마크 Lite 통과] 정분류 {bench_lite['accuracy_pct']}% "
-        f"({bench_lite['correct']}/{bench_lite['total']}), "
-        f"오이동 {bench_lite['misroute_pct']}%, 확인필요 {bench_lite['unsorted_pct']}%"
+        f"[분류 품질 벤치마크 Lite 통과] 정밀도 {bench_lite['auto_precision_pct']}%, "
+        f"정분류 {bench_lite['accuracy_pct']}% ({bench_lite['correct']}/{bench_lite['total']}), "
+        f"오이동 {bench_lite['misrouted']}건, 확인필요 {bench_lite['unsorted_pct']}%"
     )
+
+    # 별도 혼동 평가셋(영수증↔여행, 회의록↔안내문, 계약서↔가이드 등 18건) 회귀 검증
+    confusion_cases = benchmark_classification._load_external_cases(
+        Path(__file__).parent / "datasets" / "confusion_eval.json"
+    )
+    bench_conf = benchmark_classification.evaluate_mode(base_cfg, "lite", cases=confusion_cases)
+    assert bench_conf["total"] == 18
+    assert bench_conf["misrouted"] == 0, f"혼동 평가셋 오이동 발생: {bench_conf}"
+    assert bench_conf["auto_precision_pct"] == 100.0
+    assert bench_conf["correct"] == 18, f"혼동 평가셋 기대치 불일치: {bench_conf}"
+    print(
+        f"[혼동 평가셋 Lite 통과] 정밀도 {bench_conf['auto_precision_pct']}%, "
+        f"정분류 {bench_conf['accuracy_pct']}% ({bench_conf['correct']}/{bench_conf['total']}), "
+        f"오이동 {bench_conf['misrouted']}건"
+    )
+
+    # 제목(1~2번째 줄) vs 본문(4번째 줄) 줄 경계 구분 회귀 테스트 (TXT / DOCX)
+    with tempfile.TemporaryDirectory() as tmp_tb:
+        tb_dir = Path(tmp_tb)
+        clf_lite = organizer.HybridClassifier(base_cfg, force_no_ai=True)
+
+        title_lines = [
+            "견적서 제출 체크리스트",
+            "담당자 확인용 요약",
+            "제출 기한: 2026-12-30",
+            "비고: 누락 항목 점검",
+        ]
+        body_lines = [
+            "2026년 12월 용역 견적서",
+            "수신: (주)가나다 컴퍼니",
+            "발신: (주)다라마 시스템",
+            "참고: 견적서 제출 체크리스트 항목 확인 완료",
+        ]
+
+        txt_title = tb_dir / "doc_title.txt"
+        txt_title.write_text("\n".join(title_lines), encoding="utf-8")
+        txt_body = tb_dir / "doc_body.txt"
+        txt_body.write_text("\n".join(body_lines), encoding="utf-8")
+
+        assert clf_lite.classify(txt_title).category == "확인필요", "TXT 첫 줄 체크리스트는 보류되어야 함"
+        assert clf_lite.classify(txt_body).category == "업무/견적_계약", "TXT 4번째 줄 체크리스트는 제목으로 보류되면 안 됨"
+
+        from docx import Document as _Doc
+
+        docx_title = tb_dir / "doc_title.docx"
+        d1 = _Doc()
+        for ln in title_lines:
+            d1.add_paragraph(ln)
+        d1.save(str(docx_title))
+
+        docx_body = tb_dir / "doc_body.docx"
+        d2 = _Doc()
+        for ln in body_lines:
+            d2.add_paragraph(ln)
+        d2.save(str(docx_body))
+
+        assert clf_lite.classify(docx_title).category == "확인필요", "DOCX 첫 줄 체크리스트는 보류되어야 함"
+        assert clf_lite.classify(docx_body).category == "업무/견적_계약", "DOCX 4번째 줄 체크리스트는 제목으로 보류되면 안 됨"
+
+    # 벤치마크 지표 분리 회귀 테스트: 추천 전용 건수는 auto_moved에 포함되지 않고 auto_moved==0이면 정밀도 '—'
+    doc_cats = [c["name"] for c in base_cfg["categories"] if not c.get("extensions")]
+    fin_idx = doc_cats.index("일상/금융_영수증")
+    proto_vecs = [[1.0 if j == i else 0.0 for j in range(len(doc_cats))] for i in range(len(doc_cats))]
+    doc_vec = [0.0] * len(doc_cats)
+    doc_vec[fin_idx] = 1.0
+
+    def _fake_bench_embed(self_sess, method, url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status.return_value = None
+        if url.endswith("/api/tags"):
+            resp.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
+        else:
+            inp = kwargs["json"]["input"]
+            resp.json.return_value = {"embeddings": proto_vecs if len(inp) == len(doc_cats) else [doc_vec]}
+        return resp
+
+    rec_only_case = [
+        benchmark_classification.BenchmarkCase(
+            "R01",
+            "kakaopay_test.txt",
+            "txt",
+            "카카오페이 결제완료 15,000원 일시불",
+            "일상/금융_영수증",
+            "추천분리검증",
+        )
+    ]
+    with patch("organizer.requests.Session.request", autospec=True, side_effect=_fake_bench_embed):
+        bench_emb = benchmark_classification.evaluate_mode(base_cfg, "embedding", cases=rec_only_case)
+    assert bench_emb["auto_moved"] == 0, "추천 전용 파일은 auto_moved에 포함되면 안 됨"
+    assert bench_emb["auto_precision_pct"] is None, "auto_moved==0이면 정밀도는 None이어야 함"
+    assert bench_emb["recommended_count"] == 1
+    assert bench_emb["recommended_correct"] == 1
+    assert bench_emb["recommend_precision_pct"] == 100.0
+    md_report = benchmark_classification.format_markdown_report([bench_emb])
+    assert "— (0/0)" in md_report, f"0건 자동 이동 정밀도는 '— (0/0)'으로 표시되어야 함: {md_report}"
+    print("[줄 경계(제목 vs 본문) + 추천/자동이동 지표 분리 테스트 통과]")
 
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
 

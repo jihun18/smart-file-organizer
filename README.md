@@ -132,12 +132,12 @@ python -X utf8 test_organizer.py
 - **Ollama(`qwen2.5:3b`) 실측:** 규칙이 `확인필요`로 보낸 8건에 호출되었습니다(호출 8건 평균 21.36초, 첫 호출 52.13초). 이 중 회의 초안 1건은 올바르게 분류했지만, 카카오페이 결제 문서(`일상/여행_예약`)와 제주 여행 메모(`업무/기획_보고`) 2건을 오분류했습니다.
 - 즉, **일반 사용자는 Lite(규칙 전용) 또는 표준(규칙+OCR)을 기본으로 사용하고, 임베딩 추천·Ollama는 필요 시 선택적으로 켜는 것을 권장**합니다. (`local_only: true`에서는 비로컬 주소·환경 프록시·HTTP 리다이렉트를 모두 차단합니다.)
 
-내 PC에서 직접 비교 측정하려면 아래 명령을 실행하세요(`--dataset`으로 별도 승인 표본 JSON도 평가 가능):
+내 PC에서 직접 비교 측정하려면 아래 명령을 실행하세요(`--dataset`으로 별도 혼동/승인 표본 JSON 평가 및 정밀도·혼동 폴더 쌍·보류 감소량 확인 가능):
 
 ```bash
 python -X utf8 benchmark_classification.py --mode embedding
-python -X utf8 benchmark_classification.py --mode all
-python -X utf8 benchmark_classification.py --mode embedding --dataset my_samples.json
+python -X utf8 benchmark_classification.py --mode lite --dataset datasets/confusion_eval.json
+python -X utf8 benchmark_classification.py --mode all --dataset my_samples.json
 ```
 
 
