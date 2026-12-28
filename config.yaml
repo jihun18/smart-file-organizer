@@ -49,9 +49,11 @@ receipt_ledger:
 # 로컬 AI (Ollama) 설정 - 미설치/미실행 상태면 자동으로 규칙 기반 모드로 동작합니다.
 ollama:
   enabled: true
-  url: "http://localhost:11434"
+  # 사내 문서 외부 전송 차단 가드: true이면 127.0.0.1 / localhost 외 주소 호출을 차단
+  local_only: true
+  url: "http://127.0.0.1:11434"
   # 한국어 성능과 속도를 고려한 추천 모델:
-  # - RAM 8~16GB: qwen2.5:3b (가볍고 빠름) 또는 qwen3:4b
+  # - RAM 8~16GB: qwen2.5:3b 또는 qwen3:4b-instruct-2507-q4_K_M
   # - RAM 16GB+ / GPU 보유: qwen2.5:7b 또는 gemma3:4b
   model: "qwen2.5:3b"
   timeout_seconds: 60
@@ -60,10 +62,28 @@ ollama:
   # AI 확신도가 이 값 미만이면 억지로 분류하지 않고 확인필요로 보냄 (0.0 ~ 1.0)
   min_confidence: 0.7
 
+# 초경량 로컬 임베딩 추천기 (Apache 2.0: qwen3-embedding:0.6b, 약 639 MB)
+# 규칙 분류에서 확인필요가 나온 문서에만 /api/embed를 호출해 폴더별 대표 예문과 유사도를 비교합니다.
+embedding:
+  enabled: false
+  # true이면 자동 이동하지 않고 확인필요에 두며, 로그·미리보기에 추천 폴더와 점수만 기록합니다.
+  recommend_only: true
+  # 사내 문서 외부 전송 차단 가드: true이면 127.0.0.1 / localhost 외 주소 호출을 차단
+  local_only: true
+  url: "http://127.0.0.1:11434"
+  model: "qwen3-embedding:0.6b"
+  timeout_seconds: 30
+  # 1위 유사도가 min_score 미만이거나, 1·2위 점수 차이가 min_margin 미만이면 보류
+  min_score: 0.55
+  min_margin: 0.05
+
 # 1차 규칙 기반 분류 (빠르고 정확함, AI 호출 없이 즉시 처리)
 categories:
   - name: "학습/시험_자격증"
     description: "외부평가, 기출문제, 공개문제, 시험지, NCS, 자격증, 강의·교육 자료"
+    examples:
+      - "국가기술자격 필기 실기 시험 대비 요약 노트 및 기출 풀이"
+      - "대학 전공 강의 슬라이드, 학습 과제 및 교육 훈련 교재"
     keywords:
       - "외부평가"
       - "공개자료"
@@ -79,6 +99,9 @@ categories:
 
   - name: "업무/개발_기술"
     description: "소프트웨어·하드웨어 개발 문서, 기술 매뉴얼, API 명세, 설계서, 가이드"
+    examples:
+      - "서버 연동 인터페이스 스펙, 데이터베이스 스키마 및 시스템 구성 문서"
+      - "개발 환경 설치 절차, 디버깅 로그 분석 및 트러블슈팅 문서"
     keywords:
       - "매뉴얼"
       - "가이드"
@@ -93,6 +116,9 @@ categories:
 
   - name: "업무/견적_계약"
     description: "견적서, 계약서, 발주서, 세금계산서, 사업자등록증 등 거래·계약 문서"
+    examples:
+      - "거래처 용역 조건, 유지보수 단가, 월 정산 금액 및 계약 기간 협의 문서"
+      - "물품 납품, 구매 발주, 공급가액 및 대금 지급 조건 안내"
     keywords:
       - "견적서"
       - "계약서"
@@ -106,6 +132,9 @@ categories:
 
   - name: "업무/기획_보고"
     description: "기획안, 제안서, 결과보고서, 주간/월간 보고, 회의록, 발표자료"
+    examples:
+      - "팀 미팅 안건, 신규 기능 출시 일정 조율, 이슈 점검 및 업무 분배 정리"
+      - "사업 성과 분석, 분기 목표 점검 및 경영진 보고용 요약 자료"
     keywords:
       - "기획안"
       - "기획서"
@@ -120,6 +149,9 @@ categories:
 
   - name: "업무/공문_행정"
     description: "공문, 안내문, 신청서, 증명서, 사내 규정, 인사·총무 문서"
+    examples:
+      - "사내 연차 촉진, 복리후생 변경, 인사 발령 및 총무 공지 사항"
+      - "대외 협조 요청, 공식 민원 서류, 재직 및 경력 확인 서식"
     keywords:
       - "공문"
       - "협조전"
@@ -134,6 +166,9 @@ categories:
 
   - name: "일상/금융_영수증"
     description: "카드 명세서, 영수증, 이체확인증, 연말정산, 보험, 세금, 공과금"
+    examples:
+      - "가맹점 카드 승인, 간편결제 완료 내역, 일시불 결제 금액 안내"
+      - "은행 계좌 이체, 월세 납부, 세금 공제 및 보험료 청구 내역"
     keywords:
       - "명세서"
       - "영수증"
@@ -148,6 +183,9 @@ categories:
 
   - name: "일상/여행_예약"
     description: "항공권, 숙소 예약, 호텔 바우처, 여행 일정표, 티켓"
+    examples:
+      - "국내외 여행 코스, 숙소 숙박 일정, 렌터카 및 교통편 예약 정리"
+      - "비행기 탑승 수속, 관광지 입장권 및 가족 나들이 계획"
     keywords:
       - "예약확인"
       - "항공권"

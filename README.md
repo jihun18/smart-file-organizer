@@ -83,16 +83,24 @@
 
 ---
 
-## 로컬 AI (Ollama) 연결 (선택 · 무료 오프라인)
+## 로컬 AI · 경량 임베딩 추천 (선택 · Apache 2.0 / 로컬 전용)
 
 1. https://ollama.com 에서 Ollama 설치
-2. *(선택)* Windows에서 모델 저장 위치를 E드라이브로 바꾸려면 PowerShell에서 1회 실행 후 Ollama 재시작:
+2. *(사내 PC 권장)* Ollama 클라우드 기능 비활성화 및 로컬 전용 제한:
+   - 앱 기본값으로 `local_only: true`와 `http://127.0.0.1:11434`가 적용되어 외부 호스트 호출을 차단하며, 승인된 로컬 모델이 설치되지 않았으면 다른 모델로 대체하지 않고 `확인필요`로 보류합니다.
+   - Ollama 서버 자체의 클라우드 기능을 끄려면 PowerShell에서 아래 환경 변수를 설정 후 Ollama를 재시작하세요:
+     ```powershell
+     [System.Environment]::SetEnvironmentVariable("OLLAMA_NO_CLOUD", "1", "User")
+     ```
+3. *(선택)* Windows에서 모델 저장 위치를 E드라이브로 바꾸려면:
    ```powershell
    [System.Environment]::SetEnvironmentVariable("OLLAMA_MODELS", "E:\ollama\models", "User")
    ```
-3. 모델 다운로드:
+4. **초경량 임베딩 추천 실험 (`qwen3-embedding:0.6b`, Apache 2.0, 약 639 MB):**
+   - `config.yaml`의 `embedding.enabled: true`로 켜면 규칙에서 `확인필요`로 보류된 문서에만 `/api/embed`를 호출합니다.
+   - 기본값은 **자동 이동 없이 추천만(`recommend_only: true`)**이며, 1위 유사도(`min_score`)와 1·2위 차이(`min_margin`)를 모두 넘을 때만 로그·미리보기에 추천 폴더를 기록합니다.
    ```powershell
-   ollama pull qwen2.5:3b
+   ollama pull qwen3-embedding:0.6b
    ```
 
 ---
@@ -120,10 +128,13 @@ python -X utf8 test_organizer.py
 - Ollama(`qwen2.5:3b`)는 규칙이 `확인필요`로 보낸 8건에 호출되었습니다(호출 8건 평균 21.36초, 첫 호출 52.13초). 이 중 회의 초안 1건은 올바르게 분류했지만, 카카오페이 결제 문서(`일상/여행_예약`)와 제주 여행 메모(`업무/기획_보고`) 2건을 오분류했습니다.
 - 즉, 소형 로컬 모델은 정분류를 소폭 늘리는 대신 오분류와 지연 시간이 함께 증가하므로 **일반 사용자는 Lite(규칙 전용) 또는 표준(규칙+OCR)을 기본으로 사용하고, Ollama는 필요 시 선택적으로 켜는 것을 권장**합니다.
 
-내 PC에서 직접 비교 측정하려면 아래 명령을 실행하세요:
+내 PC에서 직접 비교 측정하려면 아래 명령을 실행하세요(`--dataset`으로 별도 승인 표본 JSON도 평가 가능):
 
 ```bash
-python -X utf8 benchmark_classification.py --mode both
+python -X utf8 benchmark_classification.py --mode embedding
+python -X utf8 benchmark_classification.py --mode all
+python -X utf8 benchmark_classification.py --mode embedding --dataset my_samples.json
 ```
+
 
 

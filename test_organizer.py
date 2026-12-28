@@ -1078,6 +1078,9 @@ def run_tests() -> None:
     # 실제 RapidOCR 한국어 영수증 통합 테스트
     test_real_ocr_if_installed(base_cfg)
 
+    # 임베딩 추천 전용 모드 + 로컬 전용 보안 가드 회귀 테스트
+    test_embedding_recommender_and_local_guard(base_cfg)
+
     # 한국어 문서 30건 분류 품질 벤치마크 (Lite 오이동률 0% 회귀 검증)
     import benchmark_classification
 
@@ -1093,6 +1096,124 @@ def run_tests() -> None:
     )
 
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
+
+
+def test_embedding_recommender_and_local_guard(base_cfg: dict) -> None:
+    """임베딩 추천 전용 모드, 점수/마진 보류, 비로컬 URL 차단, 미승인 모델 보류를 검증합니다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        sample = tmp_path / "kakaopay_1225.txt"
+        sample.write_text("카카오페이 결제완료 올리브영 28,400원 일시불", encoding="utf-8")
+
+        # 1) 비로컬 URL 차단 (local_only=True 기본값)
+        ext_cfg = json.loads(json.dumps(base_cfg))
+        ext_cfg["embedding"]["enabled"] = True
+        ext_cfg["embedding"]["url"] = "http://example.com:11434"
+        ext_cfg["ollama"]["enabled"] = True
+        ext_cfg["ollama"]["url"] = "http://example.com:11434"
+        with (
+            patch("organizer.requests.get") as mock_get,
+            patch("organizer.requests.post") as mock_post,
+        ):
+            clf_ext = organizer.HybridClassifier(ext_cfg, force_no_ai=False)
+            res_ext = clf_ext.classify(sample)
+            assert res_ext.category == "확인필요"
+            assert res_ext.recommended_category is None
+            assert mock_get.call_count == 0, "비로컬 URL에서는 /api/tags를 호출하면 안 됨"
+            assert mock_post.call_count == 0, "비로컬 URL에서는 /api/embed나 /api/generate를 호출하면 안 됨"
+
+        # 2) 승인되지 않은 다른 모델만 설치된 경우 임의 모델로 대체하지 않고 보류
+        unapproved_cfg = json.loads(json.dumps(base_cfg))
+        unapproved_cfg["embedding"]["enabled"] = True
+        unapproved_cfg["ollama"]["enabled"] = False
+        tags_resp = MagicMock()
+        tags_resp.status_code = 200
+        tags_resp.json.return_value = {"models": [{"name": "other-unapproved-model:latest"}]}
+        with patch("organizer.requests.get", return_value=tags_resp):
+            clf_unapp = organizer.HybridClassifier(unapproved_cfg, force_no_ai=False)
+            assert clf_unapp.check_embedding() is False
+            res_unapp = clf_unapp.classify(sample)
+            assert res_unapp.category == "확인필요"
+            assert res_unapp.recommended_category is None
+
+        # 3) recommend_only=True: 높은 유사도 + 충분한 마진 -> 파일은 확인필요 유지, 추천만 기록
+        doc_cats = [c["name"] for c in base_cfg["categories"] if not c.get("extensions")]
+        fin_idx = doc_cats.index("일상/금융_영수증")
+        trv_idx = doc_cats.index("일상/여행_예약")
+
+        def make_unit_vec(index: int, dim: int) -> list[float]:
+            v = [0.0] * dim
+            v[index] = 1.0
+            return v
+
+        proto_vecs = [make_unit_vec(i, len(doc_cats)) for i in range(len(doc_cats))]
+
+        def make_embed_mock(doc_vec: list[float]):
+            def _fake_post(url, json=None, timeout=30):
+                resp = MagicMock()
+                resp.raise_for_status.return_value = None
+                inp = json["input"]
+                if len(inp) == len(doc_cats):
+                    resp.json.return_value = {"embeddings": proto_vecs}
+                else:
+                    resp.json.return_value = {"embeddings": [doc_vec]}
+                return resp
+
+            return _fake_post
+
+        ok_tags = MagicMock()
+        ok_tags.status_code = 200
+        ok_tags.json.return_value = {"models": [{"name": "qwen3-embedding:0.6b"}]}
+
+        rec_cfg = json.loads(json.dumps(base_cfg))
+        rec_cfg["embedding"]["enabled"] = True
+        rec_cfg["embedding"]["recommend_only"] = True
+        rec_cfg["ollama"]["enabled"] = False
+
+        # 강한 금융 유사도 (score=0.90, margin=+0.80)
+        strong_fin_vec = [0.0] * len(doc_cats)
+        strong_fin_vec[fin_idx] = 0.90
+        strong_fin_vec[trv_idx] = 0.10
+        with (
+            patch("organizer.requests.get", return_value=ok_tags),
+            patch("organizer.requests.post", side_effect=make_embed_mock(strong_fin_vec)),
+        ):
+            clf_rec = organizer.HybridClassifier(rec_cfg, force_no_ai=False)
+            res_rec = clf_rec.classify(sample)
+            assert res_rec.category == "확인필요", "recommend_only=True에서는 자동 이동하면 안 됨"
+            assert res_rec.method == "embedding_recommend"
+            assert res_rec.recommended_category == "일상/금융_영수증"
+            assert "[임베딩추천]" in res_rec.reason
+            assert len(clf_rec.embed_latencies_ms) == 2  # 프로토타입 1회 + 문서 1회
+
+        # 4) 작은 마진 (1위 0.72, 2위 0.70 -> margin 0.02 < 0.05) -> 추천 보류
+        close_vec = [0.0] * len(doc_cats)
+        close_vec[fin_idx] = 0.72
+        close_vec[trv_idx] = 0.70
+        with (
+            patch("organizer.requests.get", return_value=ok_tags),
+            patch("organizer.requests.post", side_effect=make_embed_mock(close_vec)),
+        ):
+            clf_close = organizer.HybridClassifier(rec_cfg, force_no_ai=False)
+            res_close = clf_close.classify(sample)
+            assert res_close.category == "확인필요"
+            assert res_close.method == "embedding_deferred"
+            assert res_close.recommended_category is None
+
+        # 5) 낮은 점수 (1위 0.40 < 0.55) -> 추천 보류
+        low_vec = [0.35] * len(doc_cats)
+        low_vec[fin_idx] = 0.45
+        with (
+            patch("organizer.requests.get", return_value=ok_tags),
+            patch("organizer.requests.post", side_effect=make_embed_mock(low_vec)),
+        ):
+            clf_low = organizer.HybridClassifier(rec_cfg, force_no_ai=False)
+            res_low = clf_low.classify(sample)
+            assert res_low.category == "확인필요"
+            assert res_low.method == "embedding_deferred"
+            assert res_low.recommended_category is None
+
+    print("[임베딩 추천 전용 + 로컬 전용 보안 가드 테스트 통과]")
 
 
 if __name__ == "__main__":

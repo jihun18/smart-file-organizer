@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 import yaml
@@ -134,9 +135,41 @@ CLUTTER_PATTERNS = [
 class ClassificationResult:
     category: str
     suggested_stem: str | None
-    method: str  # "rule_ext" | "rule_keyword" | "ollama" | "unsorted"
+    method: str  # "rule_ext" | "rule_keyword" | "embedding_recommend" | "embedding_deferred" | "embedding" | "ollama" | "unsorted"
     reason: str
     extracted_text: str = ""
+    recommended_category: str | None = None
+    embedding_score: float | None = None
+    embedding_margin: float | None = None
+
+
+def _is_local_ollama_url(url: str) -> bool:
+    """로컬 호스트(127.0.0.1 / localhost / ::1) 주소인지 검증합니다."""
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for a, b in zip(vec_a, vec_b):
+        fa = float(a)
+        fb = float(b)
+        dot += fa * fb
+        norm_a += fa * fa
+        norm_b += fb * fb
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
@@ -340,14 +373,61 @@ class HybridClassifier:
         self.categories: list[dict[str, Any]] = cfg.get("categories", [])
         self.unsorted_folder: str = cfg.get("unsorted_folder", "확인필요")
         self.ollama_cfg: dict[str, Any] = cfg.get("ollama", {})
+        self.embedding_cfg: dict[str, Any] = cfg.get("embedding", {})
         self.ocr_cfg: dict[str, Any] = cfg.get("ocr", {})
         self.ai_enabled: bool = bool(self.ollama_cfg.get("enabled", False)) and not force_no_ai
+        self.embedding_enabled: bool = (
+            bool(self.embedding_cfg.get("enabled", False)) and not force_no_ai
+        )
         self.log_path = log_path
         self._ollama_checked = False
         self._ollama_available = False
+        self._embedding_checked = False
+        self._embedding_available = False
+        self._category_embeddings: list[tuple[str, list[float]]] | None = None
+        self.embed_latencies_ms: list[float] = []
 
     def _log(self, msg: str) -> None:
         log_message(msg, self.log_path)
+
+    def _is_endpoint_allowed(self, section_cfg: dict[str, Any], label: str) -> tuple[bool, str]:
+        base_url = str(section_cfg.get("url", "http://127.0.0.1:11434")).strip().rstrip("/")
+        local_only = bool(section_cfg.get("local_only", True))
+        if local_only and not _is_local_ollama_url(base_url):
+            self._log(
+                f"[보안차단] {label} 로컬 전용 모드(local_only=true)에서 외부 주소 호출을 차단했습니다: {base_url}"
+            )
+            return False, base_url
+        return True, base_url
+
+    def _check_local_model(self, section_cfg: dict[str, Any], default_model: str, label: str) -> bool:
+        allowed, base_url = self._is_endpoint_allowed(section_cfg, label)
+        if not allowed:
+            return False
+        target_model = str(section_cfg.get("model", default_model)).strip()
+        if not target_model:
+            return False
+        try:
+            resp = requests.get(f"{base_url}/api/tags", timeout=2)
+            if resp.status_code != 200:
+                return False
+            models = [str(m.get("name", "")).strip() for m in resp.json().get("models", [])]
+            if not models:
+                self._log(
+                    f"[안내] Ollama는 켜져 있지만 승인된 로컬 모델({target_model})이 설치되어 있지 않아 확인필요로 보류합니다."
+                )
+                return False
+            accepted = {target_model}
+            if ":" not in target_model:
+                accepted.add(f"{target_model}:latest")
+            if not any(m in accepted for m in models):
+                self._log(
+                    f"[안내] 승인된 로컬 모델({target_model})이 설치되어 있지 않아 다른 모델로 대체하지 않고 확인필요로 보류합니다."
+                )
+                return False
+            return True
+        except requests.RequestException:
+            return False
 
     def check_ollama(self) -> bool:
         if not self.ai_enabled:
@@ -355,29 +435,21 @@ class HybridClassifier:
         if self._ollama_checked:
             return self._ollama_available
         self._ollama_checked = True
-        base_url = self.ollama_cfg.get("url", "http://localhost:11434").rstrip("/")
-        target_model = str(self.ollama_cfg.get("model", "qwen2.5:3b")).strip()
-        try:
-            resp = requests.get(f"{base_url}/api/tags", timeout=2)
-            if resp.status_code != 200:
-                self._ollama_available = False
-                return False
-            models = [m.get("name", "") for m in resp.json().get("models", [])]
-            if not models:
-                self._log(
-                    "[안내] Ollama는 켜져 있지만 설치된 모델이 없습니다. (예: ollama pull qwen2.5:3b)"
-                )
-                self._ollama_available = False
-                return False
-            if target_model not in models and f"{target_model}:latest" not in models:
-                self._log(
-                    f"[안내] 설정된 모델({target_model})이 없어 설치된 모델({models[0]})을 대신 사용합니다."
-                )
-                self.ollama_cfg["model"] = models[0]
-            self._ollama_available = True
-        except requests.RequestException:
-            self._ollama_available = False
+        self._ollama_available = self._check_local_model(
+            self.ollama_cfg, "qwen2.5:3b", "Ollama LLM"
+        )
         return self._ollama_available
+
+    def check_embedding(self) -> bool:
+        if not self.embedding_enabled:
+            return False
+        if self._embedding_checked:
+            return self._embedding_available
+        self._embedding_checked = True
+        self._embedding_available = self._check_local_model(
+            self.embedding_cfg, "qwen3-embedding:0.6b", "Ollama 임베딩"
+        )
+        return self._embedding_available
 
     def classify(self, path: Path) -> ClassificationResult:
         ext = path.suffix.lower()
@@ -465,7 +537,13 @@ class HybridClassifier:
                         extracted_text=text,
                     )
 
-        # 5) 2차: 규칙에 안 걸리거나 동점인 문서만 로컬 Ollama AI로 분류
+        # 5-a) 2차(경량): 규칙에 안 걸리거나 동점인 문서에 로컬 임베딩 추천/분류
+        if is_doc and self.check_embedding():
+            emb_res = self._classify_with_embedding(path, text)
+            if emb_res is not None:
+                return emb_res
+
+        # 5-b) 2차(생성형): 규칙에 안 걸리거나 동점인 문서만 로컬 Ollama AI로 분류
         if is_doc and self.check_ollama():
             ai_res = self._classify_with_ollama(path, text)
             if ai_res is not None:
@@ -480,8 +558,128 @@ class HybridClassifier:
             extracted_text=text,
         )
 
+    def _embed_texts(self, texts: list[str]) -> list[list[float]] | None:
+        allowed, base_url = self._is_endpoint_allowed(self.embedding_cfg, "Ollama 임베딩")
+        if not allowed:
+            return None
+        model = str(self.embedding_cfg.get("model", "qwen3-embedding:0.6b")).strip()
+        timeout = int(self.embedding_cfg.get("timeout_seconds", 30))
+        t0 = time.perf_counter()
+        try:
+            resp = requests.post(
+                f"{base_url}/api/embed",
+                json={"model": model, "input": texts},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Ollama /api/embed 응답이 JSON 객체가 아닙니다.")
+            embeddings = payload.get("embeddings")
+            if not isinstance(embeddings, list) or len(embeddings) != len(texts):
+                raise ValueError("임베딩 벡터 개수가 입력과 일치하지 않습니다.")
+            self.embed_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            return embeddings
+        except Exception as exc:
+            self._log(f"[경고] Ollama 임베딩 호출 실패 ({exc}) -> 확인필요로 보류")
+            return None
+
+    def _ensure_category_embeddings(self) -> list[tuple[str, list[float]]] | None:
+        if self._category_embeddings is not None:
+            return self._category_embeddings
+        doc_cats = [c for c in self.categories if not c.get("extensions")]
+        if not doc_cats:
+            return None
+        proto_texts: list[str] = []
+        cat_names: list[str] = []
+        for cat in doc_cats:
+            name = str(cat["name"])
+            desc = str(cat.get("description", "")).strip()
+            examples = [str(e).strip() for e in cat.get("examples", []) if str(e).strip()]
+            parts = [f"폴더: {name}"]
+            if desc:
+                parts.append(f"설명: {desc}")
+            if examples:
+                parts.append("예시: " + " / ".join(examples))
+            proto_texts.append("\n".join(parts))
+            cat_names.append(name)
+
+        vectors = self._embed_texts(proto_texts)
+        if vectors is None:
+            return None
+        self._category_embeddings = list(zip(cat_names, vectors))
+        return self._category_embeddings
+
+    def _classify_with_embedding(self, path: Path, text: str) -> ClassificationResult | None:
+        prototypes = self._ensure_category_embeddings()
+        if not prototypes:
+            return None
+        snippet = text[:1200].strip() if text else ""
+        doc_input = f"파일명: {path.stem}\n내용: {snippet}" if snippet else f"파일명: {path.stem}"
+        doc_vecs = self._embed_texts([doc_input])
+        if not doc_vecs:
+            return None
+        doc_vec = doc_vecs[0]
+
+        scores = [
+            (_cosine_similarity(doc_vec, proto_vec), cat_name)
+            for cat_name, proto_vec in prototypes
+        ]
+        scores.sort(key=lambda x: x[0], reverse=True)
+        best_score, best_cat = scores[0]
+        second_score = scores[1][0] if len(scores) > 1 else 0.0
+        margin = best_score - second_score
+
+        min_score = float(self.embedding_cfg.get("min_score", 0.55))
+        min_margin = float(self.embedding_cfg.get("min_margin", 0.05))
+        recommend_only = bool(self.embedding_cfg.get("recommend_only", True))
+        model = str(self.embedding_cfg.get("model", "qwen3-embedding:0.6b")).strip()
+
+        if best_score < min_score or margin < min_margin:
+            return ClassificationResult(
+                category=self.unsorted_folder,
+                suggested_stem=None,
+                method="embedding_deferred",
+                reason=(
+                    f"임베딩 보류({model}, 최고 {best_cat} {best_score:.2f}, "
+                    f"차이 +{margin:.2f} < 기준 {min_score:.2f}/+{min_margin:.2f})"
+                ),
+                extracted_text=text,
+                recommended_category=None,
+                embedding_score=round(best_score, 4),
+                embedding_margin=round(margin, 4),
+            )
+
+        if recommend_only:
+            return ClassificationResult(
+                category=self.unsorted_folder,
+                suggested_stem=None,
+                method="embedding_recommend",
+                reason=(
+                    f"[임베딩추천] 추천: {best_cat} "
+                    f"({model}, 유사도 {best_score:.2f}, 차이 +{margin:.2f}) — 자동 이동 안 함"
+                ),
+                extracted_text=text,
+                recommended_category=best_cat,
+                embedding_score=round(best_score, 4),
+                embedding_margin=round(margin, 4),
+            )
+
+        return ClassificationResult(
+            category=best_cat,
+            suggested_stem=None,
+            method="embedding",
+            reason=f"임베딩({model}, 유사도 {best_score:.2f}, 차이 +{margin:.2f})",
+            extracted_text=text,
+            recommended_category=best_cat,
+            embedding_score=round(best_score, 4),
+            embedding_margin=round(margin, 4),
+        )
+
     def _classify_with_ollama(self, path: Path, text: str) -> ClassificationResult | None:
-        base_url = self.ollama_cfg.get("url", "http://localhost:11434").rstrip("/")
+        allowed, base_url = self._is_endpoint_allowed(self.ollama_cfg, "Ollama LLM")
+        if not allowed:
+            return None
         model = self.ollama_cfg.get("model", "qwen2.5:3b")
         timeout = int(self.ollama_cfg.get("timeout_seconds", 60))
         suggest_name = bool(self.ollama_cfg.get("suggest_filename", True))
