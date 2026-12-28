@@ -1097,7 +1097,7 @@ def run_tests() -> None:
     assert bench_lite["available"] is True
     assert bench_lite["total"] == 30
     assert bench_lite["misrouted"] == 0, f"Lite 벤치마크 오이동 발생: {bench_lite}"
-    assert bench_lite["correct"] >= 24, f"Lite 벤치마크 정분류율 하락: {bench_lite}"
+    assert bench_lite["correct"] >= 25, f"Lite 벤치마크 정분류율 하락: {bench_lite}"
     assert bench_lite["auto_precision_pct"] == 100.0
     print(
         f"[분류 품질 벤치마크 Lite 통과] 정밀도 {bench_lite['auto_precision_pct']}%, "
@@ -1105,15 +1105,15 @@ def run_tests() -> None:
         f"오이동 {bench_lite['misrouted']}건, 확인필요 {bench_lite['unsorted_pct']}%"
     )
 
-    # 별도 혼동 평가셋(영수증↔여행, 회의록↔안내문, 계약서↔가이드 등 18건) 회귀 검증
+    # 별도 혼동 평가셋(영수증↔여행, 회의록↔안내문, 계약서↔가이드, 간편결제↔함정 24건) 회귀 검증
     confusion_cases = benchmark_classification._load_external_cases(
         Path(__file__).parent / "datasets" / "confusion_eval.json"
     )
     bench_conf = benchmark_classification.evaluate_mode(base_cfg, "lite", cases=confusion_cases)
-    assert bench_conf["total"] == 18
+    assert bench_conf["total"] == 24
     assert bench_conf["misrouted"] == 0, f"혼동 평가셋 오이동 발생: {bench_conf}"
     assert bench_conf["auto_precision_pct"] == 100.0
-    assert bench_conf["correct"] == 18, f"혼동 평가셋 기대치 불일치: {bench_conf}"
+    assert bench_conf["correct"] == 24, f"혼동 평가셋 기대치 불일치: {bench_conf}"
     print(
         f"[혼동 평가셋 Lite 통과] 정밀도 {bench_conf['auto_precision_pct']}%, "
         f"정분류 {bench_conf['accuracy_pct']}% ({bench_conf['correct']}/{bench_conf['total']}), "
@@ -1178,6 +1178,43 @@ def run_tests() -> None:
         assert clf_lite.classify(hwpx_title).category == "확인필요", "HWPX 첫 문단 체크리스트는 보류되어야 함"
         assert clf_lite.classify(hwpx_body).category == "업무/견적_계약", "HWPX 4번째 문단 체크리스트는 제목으로 보류되면 안 됨"
 
+        # 간편결제 복합 단서 오분류 방지 회귀 테스트 (미결제 예약 / 테스트 메모 / 연동 가이드 인용 예시)
+        unpaid_booking = tb_dir / "stay_unpaid.txt"
+        unpaid_booking.write_text(
+            "숙소 이용 안내\n요금: 95,000원\n결제수단: 네이버페이\n아직 결제되지 않았습니다.",
+            encoding="utf-8",
+        )
+        assert clf_lite.classify(unpaid_booking).category == "확인필요", (
+            "미결제 숙소 예약 문서는 금융·영수증으로 오분류되면 안 됨"
+        )
+
+        mock_pay_memo = tb_dir / "tosspay_test_memo.txt"
+        mock_pay_memo.write_text(
+            "토스페이 테스트 메모\n아래는 가상 입력 예시입니다.\n가맹점: 샘플카페, 일시불 12,000원 결제완료",
+            encoding="utf-8",
+        )
+        assert clf_lite.classify(mock_pay_memo).category == "확인필요", (
+            "가상 입력 테스트 메모는 금융·영수증으로 오분류되면 안 됨"
+        )
+
+        pay_guide = tb_dir / "결제_연동_가이드.txt"
+        pay_guide.write_text(
+            "결제 연동 가이드\n카카오페이 완료 화면 예시:\n가맹점: 테스트상점 / 일시불 10,000원 결제완료 / 거래번호 TX-0001",
+            encoding="utf-8",
+        )
+        assert clf_lite.classify(pay_guide).category == "업무/개발_기술", (
+            "완료 화면을 인용한 결제 연동 가이드는 개발·기술로 유지되어야 함"
+        )
+
+        real_kakaopay = tb_dir / "kakaopay_real.txt"
+        real_kakaopay.write_text(
+            "카카오페이 결제완료 안내\n가맹점: 올리브영 명동점\n일시불 28,400원 결제되었습니다 (2026-12-25).",
+            encoding="utf-8",
+        )
+        assert clf_lite.classify(real_kakaopay).category == "일상/금융_영수증", (
+            "실제 카카오페이 결제완료 내역은 금융·영수증으로 정분류되어야 함"
+        )
+
     # 벤치마크 지표 분리 + 다중 예문 max-pool + --sweep (튜닝/평가 표본 분리) 회귀 테스트
     doc_cats = [c["name"] for c in base_cfg["categories"] if not c.get("extensions")]
     fin_idx = doc_cats.index("일상/금융_영수증")
@@ -1191,7 +1228,7 @@ def run_tests() -> None:
 
     def _doc_vec_for_text(text_item: str) -> list[float]:
         v = [0.0] * len(doc_cats)
-        if "카카오페이" in text_item:
+        if "지출내역" in text_item:
             v[fin_idx] = 0.85
             v[trv_idx] = 0.15
         elif "제주도" in text_item:
@@ -1224,9 +1261,9 @@ def run_tests() -> None:
     rec_only_case = [
         benchmark_classification.BenchmarkCase(
             "R01",
-            "kakaopay_test.txt",
+            "expense_note.txt",
             "txt",
-            "카카오페이 결제완료 15,000원 일시불",
+            "12월 지출내역 정리 - 커피 4,500원, 점심 10,500원",
             "일상/금융_영수증",
             "추천분리검증",
         )
@@ -1244,7 +1281,7 @@ def run_tests() -> None:
     # --sweep: 튜닝 표본과 별도 Holdout 평가 표본 분리 검증
     tune_cases = [
         benchmark_classification.BenchmarkCase(
-            "T1", "kakaopay_1.txt", "txt", "카카오페이 결제완료 15,000원", "일상/금융_영수증", "tune"
+            "T1", "expense_1.txt", "txt", "이번 주 지출내역 메모 15,000원", "일상/금융_영수증", "tune"
         ),
         benchmark_classification.BenchmarkCase(
             "T2", "memo_1.txt", "txt", "오늘 저녁 장보기 목록", "확인필요", "tune"
@@ -1366,8 +1403,8 @@ def test_embedding_recommender_and_local_guard(base_cfg: dict) -> None:
     """임베딩 추천 전용 모드, 점수/마진 보류, 비로컬 URL/프록시/리다이렉트 차단, 미승인 모델 보류를 검증합니다."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        sample = tmp_path / "kakaopay_1225.txt"
-        sample.write_text("카카오페이 결제완료 올리브영 28,400원 일시불", encoding="utf-8")
+        sample = tmp_path / "expense_memo_1225.txt"
+        sample.write_text("12월 생활비 지출내역 정리 - 올리브영 28,400원", encoding="utf-8")
 
         # 1) 비로컬 URL 차단 + 로컬 전용 세션 trust_env=False 확인
         ext_cfg = json.loads(json.dumps(base_cfg))

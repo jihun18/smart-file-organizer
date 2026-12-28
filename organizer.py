@@ -521,17 +521,21 @@ class HybridClassifier:
         title_lower = " ".join(non_empty_lines[:2])[:160].lower()
         lead_lower = text_lower[:350]
         header_space = f"{filename_lower.replace('_', ' ')} {title_lower}"
+        full_space = f"{filename_lower} {text_lower}"
+        has_krw_amount = bool(re.search(r"\d{1,3}(?:,\d{3})+\s*원|\d{3,}\s*원", full_space))
 
         # 3) 문서 역할·위치 가중치 기반 키워드 점수 계산
         #    - role_signals(문서 역할 단서): 파일명/제목 +4, 도입부 +3, 본문 +2
+        #    - combo_signals(복합 단서):    모든 조건 그룹(+선택적 금액)이 함께 일치할 때만 가산
         #    - keywords(일반 키워드):       파일명/제목 +3, 도입부 +2, 본문 +1
         #    - weak_keywords(약한 단서):    다른 주 단서가 1개 이상 일치할 때만 +1
         scored: list[tuple[int, str, list[str], int, dict[str, Any]]] = []
         for cat in self.categories:
             role_signals = cat.get("role_signals", [])
+            combo_signals = cat.get("combo_signals", [])
             keywords = cat.get("keywords", [])
             weak_keywords = cat.get("weak_keywords", [])
-            if not role_signals and not keywords:
+            if not role_signals and not combo_signals and not keywords:
                 continue
 
             score = 0
@@ -539,6 +543,41 @@ class HybridClassifier:
             primary_hit_count = 0
             hits: list[str] = []
             seen_terms: set[str] = set()
+
+            for combo in combo_signals:
+                if not isinstance(combo, dict):
+                    continue
+                groups = combo.get("require_all_groups", [])
+                if not groups:
+                    continue
+                if bool(combo.get("require_amount", False)) and not has_krw_amount:
+                    continue
+                excl_any = [str(t).lower() for t in combo.get("exclude_if_any", []) if str(t).strip()]
+                if any(t in full_space for t in excl_any):
+                    continue
+                excl_hdr = [
+                    str(t).lower() for t in combo.get("exclude_if_header_has", []) if str(t).strip()
+                ]
+                if any(t in header_space for t in excl_hdr):
+                    continue
+                matched_groups: list[str] = []
+                all_matched = True
+                for grp in groups:
+                    hit_term = next(
+                        (str(t) for t in grp if str(t).lower() and str(t).lower() in full_space),
+                        None,
+                    )
+                    if hit_term is None:
+                        all_matched = False
+                        break
+                    matched_groups.append(hit_term)
+                if all_matched:
+                    combo_score = int(combo.get("score", 4))
+                    score += combo_score
+                    role_hit_count += 1
+                    primary_hit_count += 1
+                    label = str(combo.get("label", "+".join(matched_groups)))
+                    hits.append(f"조합역할:{label}({'+'.join(matched_groups[:2])})")
 
             for kw in role_signals:
                 kw_l = str(kw).lower()
