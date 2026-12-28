@@ -1078,6 +1078,20 @@ def run_tests() -> None:
     # 실제 RapidOCR 한국어 영수증 통합 테스트
     test_real_ocr_if_installed(base_cfg)
 
+    # 한국어 문서 30건 분류 품질 벤치마크 (Lite 오이동률 0% 회귀 검증)
+    import benchmark_classification
+
+    bench_lite = benchmark_classification.evaluate_mode(base_cfg, "lite")
+    assert bench_lite["available"] is True
+    assert bench_lite["total"] == 30
+    assert bench_lite["misrouted"] == 0, f"Lite 벤치마크 오이동 발생: {bench_lite}"
+    assert bench_lite["correct"] >= 24, f"Lite 벤치마크 정분류율 하락: {bench_lite}"
+    print(
+        f"[분류 품질 벤치마크 Lite 통과] 정분류 {bench_lite['accuracy_pct']}% "
+        f"({bench_lite['correct']}/{bench_lite['total']}), "
+        f"오이동 {bench_lite['misroute_pct']}%, 확인필요 {bench_lite['unsorted_pct']}%"
+    )
+
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
 
 

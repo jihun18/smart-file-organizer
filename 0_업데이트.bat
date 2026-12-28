@@ -3,6 +3,8 @@ chcp 65001 > nul
 set PYTHONUTF8=1
 cd /d "%~dp0"
 
+if not exist ".git" goto zip_install
+
 echo [1/2] Updating code from GitHub...
 git pull
 if errorlevel 1 goto git_err
@@ -25,8 +27,16 @@ echo [DONE] Update complete!
 pause
 exit /b 0
 
+:zip_install
+echo [INFO] This folder was installed from a ZIP archive, not git clone.
+echo [INFO] Auto-update via git pull only works for git-cloned copies.
+echo [INFO] Please download the latest release ZIP from:
+echo        https://github.com/jihun18/smart-file-organizer/releases/latest
+pause
+exit /b 0
+
 :git_err
-echo [ERROR] git pull failed. Make sure this folder was cloned with git.
+echo [ERROR] git pull failed. Check your network connection or git status.
 pause
 exit /b 1
 
