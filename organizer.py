@@ -386,6 +386,9 @@ class HybridClassifier:
         self._embedding_available = False
         self._category_embeddings: list[tuple[str, list[float]]] | None = None
         self.embed_latencies_ms: list[float] = []
+        # 로컬 전용 호출용 세션: 환경 프록시(HTTP_PROXY 등)와 .netrc를 무시
+        self._local_session = requests.Session()
+        self._local_session.trust_env = False
 
     def _log(self, msg: str) -> None:
         log_message(msg, self.log_path)
@@ -400,6 +403,33 @@ class HybridClassifier:
             return False, base_url
         return True, base_url
 
+    def _http_request(
+        self,
+        method: str,
+        url: str,
+        section_cfg: dict[str, Any],
+        label: str,
+        **kwargs: Any,
+    ) -> requests.Response:
+        local_only = bool(section_cfg.get("local_only", True))
+        if local_only:
+            if not _is_local_ollama_url(url):
+                self._log(
+                    f"[보안차단] {label} 로컬 전용 모드(local_only=true)에서 외부 주소 호출을 차단했습니다: {url}"
+                )
+                raise requests.RequestException(f"Blocked non-local URL: {url}")
+            kwargs["allow_redirects"] = False
+            resp = self._local_session.request(method, url, **kwargs)
+            if 300 <= resp.status_code < 400:
+                self._log(
+                    f"[보안차단] {label} 로컬 전용 모드에서 HTTP 리다이렉트({resp.status_code})를 차단했습니다."
+                )
+                raise requests.RequestException(
+                    f"Blocked HTTP redirect ({resp.status_code}) in local_only mode"
+                )
+            return resp
+        return requests.request(method, url, **kwargs)
+
     def _check_local_model(self, section_cfg: dict[str, Any], default_model: str, label: str) -> bool:
         allowed, base_url = self._is_endpoint_allowed(section_cfg, label)
         if not allowed:
@@ -408,7 +438,7 @@ class HybridClassifier:
         if not target_model:
             return False
         try:
-            resp = requests.get(f"{base_url}/api/tags", timeout=2)
+            resp = self._http_request("GET", f"{base_url}/api/tags", section_cfg, label, timeout=2)
             if resp.status_code != 200:
                 return False
             models = [str(m.get("name", "")).strip() for m in resp.json().get("models", [])]
@@ -538,10 +568,20 @@ class HybridClassifier:
                     )
 
         # 5-a) 2차(경량): 규칙에 안 걸리거나 동점인 문서에 로컬 임베딩 추천/분류
-        if is_doc and self.check_embedding():
-            emb_res = self._classify_with_embedding(path, text)
-            if emb_res is not None:
-                return emb_res
+        if is_doc and self.embedding_enabled:
+            if self.check_embedding():
+                emb_res = self._classify_with_embedding(path, text)
+                if emb_res is not None:
+                    return emb_res
+            # 추천 전용 모드에서는 임베딩 모델 누락·실패 시 생성형 모델로 넘어가지 않고 확인필요에서 종료
+            if bool(self.embedding_cfg.get("recommend_only", True)):
+                return ClassificationResult(
+                    category=self.unsorted_folder,
+                    suggested_stem=None,
+                    method="unsorted",
+                    reason=tie_reason or "임베딩 추천 불가 (확인필요 보류)",
+                    extracted_text=text,
+                )
 
         # 5-b) 2차(생성형): 규칙에 안 걸리거나 동점인 문서만 로컬 Ollama AI로 분류
         if is_doc and self.check_ollama():
@@ -566,8 +606,11 @@ class HybridClassifier:
         timeout = int(self.embedding_cfg.get("timeout_seconds", 30))
         t0 = time.perf_counter()
         try:
-            resp = requests.post(
+            resp = self._http_request(
+                "POST",
                 f"{base_url}/api/embed",
+                self.embedding_cfg,
+                "Ollama 임베딩",
                 json={"model": model, "input": texts},
                 timeout=timeout,
             )
@@ -710,8 +753,11 @@ class HybridClassifier:
         )
 
         try:
-            resp = requests.post(
+            resp = self._http_request(
+                "POST",
                 f"{base_url}/api/generate",
+                self.ollama_cfg,
+                "Ollama LLM",
                 json={
                     "model": model,
                     "prompt": prompt,
