@@ -1502,12 +1502,35 @@ def process_file(
         return record
 
 
+def get_recent_committed_moves(history_path: Path, limit: int = 5) -> list[dict[str, Any]]:
+    """history.jsonl에서 확정된 이동 기록(committed 및 구버전 완료 기록)만 최신순으로 반환합니다."""
+    if limit <= 0 or not history_path.exists():
+        return []
+    with _acquire_state_lock(history_path):
+        records = _read_history_entries(history_path)
+    recent: list[dict[str, Any]] = []
+    for rec in reversed(records):
+        status = rec.get("status")
+        if status is not None and status != "committed":
+            continue
+        dst = str(rec.get("dst", "")).strip()
+        if not dst:
+            continue
+        recent.append(rec)
+        if len(recent) >= limit:
+            break
+    return recent
+
+
 def run_once(
     cfg: dict[str, Any],
     classifier: HybridClassifier,
     history_path: Path,
     dry_run: bool,
     log_path: Path | None = None,
+    on_committed: Any = None,
+    on_batch_start: Any = None,
+    on_batch_end: Any = None,
 ) -> int:
     watch_dir = resolve_path(cfg["watch_dir"])
     if not watch_dir.exists():
@@ -1521,20 +1544,28 @@ def run_once(
     reserved_paths: set[Path] = set()
     files = sorted(p for p in watch_dir.iterdir() if p.is_file())
     count = 0
-    for file_path in files:
-        rec = process_file(
-            src=file_path,
-            cfg=cfg,
-            classifier=classifier,
-            history_path=history_path,
-            batch_id=batch_id,
-            dry_run=dry_run,
-            wait_settle=False,
-            log_path=log_path,
-            reserved_paths=reserved_paths,
-        )
-        if rec:
-            count += 1
+    if on_batch_start is not None:
+        on_batch_start()
+    try:
+        for file_path in files:
+            rec = process_file(
+                src=file_path,
+                cfg=cfg,
+                classifier=classifier,
+                history_path=history_path,
+                batch_id=batch_id,
+                dry_run=dry_run,
+                wait_settle=False,
+                log_path=log_path,
+                reserved_paths=reserved_paths,
+            )
+            if rec:
+                count += 1
+                if not dry_run and rec.get("status") == "committed" and on_committed is not None:
+                    on_committed(rec)
+    finally:
+        if on_batch_end is not None:
+            on_batch_end()
 
     mode_label = "미리보기(실제 이동 안 함)" if dry_run else "정리 완료"
     log_message(f"\n총 {count}개 파일 {mode_label}.", log_path)
@@ -1549,6 +1580,9 @@ class DownloadEventHandler(FileSystemEventHandler):
         history_path: Path,
         dry_run: bool,
         log_path: Path | None = None,
+        on_committed: Any = None,
+        on_activity_start: Any = None,
+        on_activity_end: Any = None,
     ) -> None:
         self.cfg = cfg
         self.classifier = classifier
@@ -1556,6 +1590,9 @@ class DownloadEventHandler(FileSystemEventHandler):
         self.dry_run = dry_run
         self.log_path = log_path
         self.paused = False
+        self.on_committed = on_committed
+        self.on_activity_start = on_activity_start
+        self.on_activity_end = on_activity_end
 
     def on_created(self, event) -> None:  # type: ignore[override]
         if not self.paused and not event.is_directory:
@@ -1569,16 +1606,24 @@ class DownloadEventHandler(FileSystemEventHandler):
         if is_undo_suppressed(self.history_path, path):
             return
         batch_id = f"watch-{datetime.now().strftime('%H%M%S')}"
-        process_file(
-            src=path,
-            cfg=self.cfg,
-            classifier=self.classifier,
-            history_path=self.history_path,
-            batch_id=batch_id,
-            dry_run=self.dry_run,
-            wait_settle=True,
-            log_path=self.log_path,
-        )
+        if self.on_activity_start is not None:
+            self.on_activity_start()
+        try:
+            rec = process_file(
+                src=path,
+                cfg=self.cfg,
+                classifier=self.classifier,
+                history_path=self.history_path,
+                batch_id=batch_id,
+                dry_run=self.dry_run,
+                wait_settle=True,
+                log_path=self.log_path,
+            )
+            if not self.dry_run and rec and rec.get("status") == "committed" and self.on_committed is not None:
+                self.on_committed(rec)
+        finally:
+            if self.on_activity_end is not None:
+                self.on_activity_end()
 
 
 def run_watch(

@@ -14,6 +14,14 @@ rename_with_date: true
 # 파일명의 군더더기 자동 정돈 ("- 복사본", "(1)", "- Copy" 등 제거)
 clean_filename_clutter: true
 
+# 시스템 트레이 이동 완료 알림 설정
+# - count  : 건수만 표시 (회사 PC 기본 권장 — 파일명 화면 노출 방지)
+# - detail : 1건 이동 시 "파일명 → 폴더명" 표시 (여러 건은 건수로 묶음)
+# - off    : 알림 끄기
+notifications:
+  mode: "count"
+  debounce_seconds: 1.5
+
 # 정리하지 않고 무시할 확장자 및 파일명 접두사
 ignore_extensions:
   - ".tmp"
