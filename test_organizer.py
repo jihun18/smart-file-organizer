@@ -1732,6 +1732,44 @@ def test_tray_recent_moves_and_notifications(base_cfg: dict) -> None:
         recent_before_undo = organizer.get_recent_committed_moves(run_hist, limit=5)
         assert len(recent_before_undo) == 2
 
+        # 7) 실제 이동 이력(category 필드 없음)에서 dst + target_root로 실제 분류 폴더가 표시되는지 검증
+        assert all("category" not in r for r in recent_before_undo)
+        labels = [tray_app.format_recent_move_label(r, target_root=target_root) for r in recent_before_undo]
+        assert any("업무/견적_계약" in lb for lb in labels), f"실제 폴더가 표시되어야 함: {labels}"
+        assert any("일상/금융_영수증" in lb for lb in labels), f"실제 폴더가 표시되어야 함: {labels}"
+        assert not any("확인필요" in lb for lb in labels), f"분류된 파일이 확인필요로 표시되면 안 됨: {labels}"
+
+        # 단건 detail 알림도 실제 이동 이력(category 없음)에서 실제 폴더를 표시해야 함
+        single_rec = next(r for r in recent_before_undo if "견적서_샘플" in r["dst"])
+        detail_msg = tray_app.format_move_notification([single_rec], "detail", target_root=target_root)
+        assert detail_msg is not None and "→ 업무/견적_계약" in detail_msg, (
+            f"상세 알림에 실제 분류 폴더가 표시되어야 함: {detail_msg}"
+        )
+
+        # 8) 파일 분류/이동 잠금(_acquire_state_lock)이 점유된 상태에서도 최근 목록 조회가 막히지 않아야 함
+        import threading
+
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_state_lock() -> None:
+            with organizer._acquire_state_lock(run_hist):
+                lock_acquired.set()
+                release_lock.wait(timeout=3.0)
+
+        holder = threading.Thread(target=_hold_state_lock, daemon=True)
+        holder.start()
+        assert lock_acquired.wait(timeout=2.0)
+        try:
+            t0 = time.monotonic()
+            non_blocking_recent = organizer.get_recent_committed_moves(run_hist, limit=5)
+            elapsed = time.monotonic() - t0
+            assert len(non_blocking_recent) == 2
+            assert elapsed < 0.25, f"잠금 점유 중 최근 목록 조회가 블로킹됨: {elapsed:.3f}s"
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
+
         # Undo 실행 후 오래된 경로가 최근 정리 목록에서 사라져야 함
         organizer.run_undo(run_hist, undo_all=False)
         recent_after_undo = organizer.get_recent_committed_moves(run_hist, limit=5)

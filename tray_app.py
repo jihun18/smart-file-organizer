@@ -36,20 +36,50 @@ def normalize_notification_mode(mode: Any) -> str:
     return value if value in VALID_NOTIFICATION_MODES else "count"
 
 
-def format_recent_move_label(record: dict[str, Any]) -> str:
+def extract_display_folder(record: dict[str, Any], target_root: Path | None = None) -> str:
+    """이동 기록에서 표시할 분류 폴더명을 계산합니다 (category 미기록/구버전 이력은 dst에서 계산)."""
+    category = str(record.get("category") or "").strip()
+    if category:
+        return category
+    dst_raw = str(record.get("dst") or "").strip()
+    if not dst_raw:
+        return "확인필요"
+    dst_parent = Path(dst_raw).parent
+    if target_root is not None:
+        try:
+            rel = dst_parent.resolve().relative_to(target_root.resolve())
+            rel_str = rel.as_posix()
+            if rel_str and rel_str != ".":
+                return rel_str
+        except (ValueError, OSError):
+            try:
+                rel = dst_parent.relative_to(target_root)
+                rel_str = rel.as_posix()
+                if rel_str and rel_str != ".":
+                    return rel_str
+            except ValueError:
+                pass
+    return dst_parent.name or "확인필요"
+
+
+def format_recent_move_label(record: dict[str, Any], target_root: Path | None = None) -> str:
     dst_name = Path(str(record.get("dst", ""))).name or "(알 수 없는 파일)"
-    category = str(record.get("category") or "확인필요").strip() or "확인필요"
-    return f"{dst_name} — {category}"
+    folder = extract_display_folder(record, target_root=target_root)
+    return f"{dst_name} — {folder}"
 
 
-def format_move_notification(records: list[dict[str, Any]], mode: str) -> str | None:
+def format_move_notification(
+    records: list[dict[str, Any]],
+    mode: str,
+    target_root: Path | None = None,
+) -> str | None:
     resolved_mode = normalize_notification_mode(mode)
     if resolved_mode == "off" or not records:
         return None
     if len(records) == 1 and resolved_mode == "detail":
         dst_name = Path(str(records[0].get("dst", ""))).name or "(알 수 없는 파일)"
-        category = str(records[0].get("category") or "확인필요").strip() or "확인필요"
-        return f"{dst_name} → {category}"
+        folder = extract_display_folder(records[0], target_root=target_root)
+        return f"{dst_name} → {folder}"
     return f"{len(records)}개 파일 정리 완료 · 트레이에서 확인"
 
 
@@ -62,11 +92,13 @@ class MoveNotificationBatcher:
         debounce_seconds: float = 1.5,
         notify_fn: Any = None,
         on_committed_fn: Any = None,
+        target_root: Path | None = None,
     ) -> None:
         self.mode = normalize_notification_mode(mode)
         self.debounce_seconds = max(0.05, float(debounce_seconds))
         self.notify_fn = notify_fn
         self.on_committed_fn = on_committed_fn
+        self.target_root = target_root
         self._lock = threading.Lock()
         self._pending_records: list[dict[str, Any]] = []
         self._active_tasks = 0
@@ -125,7 +157,7 @@ class MoveNotificationBatcher:
             self._timer = None
             mode = self.mode
 
-        message = format_move_notification(records, mode)
+        message = format_move_notification(records, mode, target_root=self.target_root)
         if message and self.notify_fn is not None:
             try:
                 self.notify_fn(NOTIFICATION_TITLE, message)
@@ -247,6 +279,7 @@ def main() -> int:
         debounce_seconds=debounce_seconds,
         notify_fn=send_notification,
         on_committed_fn=refresh_menu,
+        target_root=target_root,
     )
 
     handler = DownloadEventHandler(
@@ -304,13 +337,20 @@ def main() -> int:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    last_recent_moves: list[dict[str, Any]] = []
+
     def build_recent_menu_items() -> list[Any]:
-        recent = get_recent_committed_moves(history_path, limit=5)
+        nonlocal last_recent_moves
+        try:
+            recent = get_recent_committed_moves(history_path, limit=5)
+            last_recent_moves = recent
+        except Exception:
+            recent = last_recent_moves
         if not recent:
             return [pystray.MenuItem("최근 정리 기록 없음", None, enabled=False)]
         items = []
         for rec in recent:
-            label = format_recent_move_label(rec)
+            label = format_recent_move_label(rec, target_root=target_root)
             dst_path = Path(str(rec["dst"]))
 
             def _make_action(target: Path):

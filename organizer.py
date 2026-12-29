@@ -1503,11 +1503,13 @@ def process_file(
 
 
 def get_recent_committed_moves(history_path: Path, limit: int = 5) -> list[dict[str, Any]]:
-    """history.jsonl에서 확정된 이동 기록(committed 및 구버전 완료 기록)만 최신순으로 반환합니다."""
+    """history.jsonl에서 확정된 이동 기록(committed 및 구버전 완료 기록)만 최신순으로 논블로킹 조회합니다."""
     if limit <= 0 or not history_path.exists():
         return []
-    with _acquire_state_lock(history_path):
+    try:
         records = _read_history_entries(history_path)
+    except OSError:
+        return []
     recent: list[dict[str, Any]] = []
     for rec in reversed(records):
         status = rec.get("status")
