@@ -1396,6 +1396,8 @@ def run_tests() -> None:
 
     print("[줄 경계(TXT/DOCX/HWPX) + 다중 예문 max-pool + --sweep 경계/실패/Holdout 테스트 통과]")
 
+    test_tray_recent_moves_and_notifications(base_cfg)
+
     print("\n✅ 모든 P0/P1 안전성 및 기능 검증 테스트 통과!")
 
 
@@ -1562,6 +1564,218 @@ def test_embedding_recommender_and_local_guard(base_cfg: dict) -> None:
             assert res_low.recommended_category is None
 
     print("[임베딩 추천 전용 + 로컬 전용 보안 가드 테스트 통과]")
+
+
+def test_tray_recent_moves_and_notifications(base_cfg: dict) -> None:
+    """트레이 최근 정리 5건, 탐색기 선택, Undo 갱신, 알림 모드/장시간 처리 묶음 디바운스를 검증합니다."""
+    import time
+    import tray_app
+
+    # 1) config.yaml 기본 알림 모드는 회사 PC 프라이버시를 위해 count(건수만 표시)
+    assert base_cfg.get("notifications", {}).get("mode") == "count", (
+        f"기본 알림 모드는 count여야 함: {base_cfg.get('notifications')}"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        history_path = tmp_path / "history.jsonl"
+        log_path = tmp_path / "tray.log"
+
+        # 2) committed + 구버전 완료(status 없음)만 최신순 최대 5건 반환, pending/undoing/unresolved 제외
+        sample_records = [
+            {"op_id": "old-legacy", "src": str(tmp_path / "a.txt"), "dst": str(tmp_path / "01_legacy.txt"), "category": "업무/기획_보고"},
+            {"op_id": "c1", "src": str(tmp_path / "b.txt"), "dst": str(tmp_path / "02_c1.txt"), "category": "업무/견적_계약", "status": "committed"},
+            {"op_id": "p1", "src": str(tmp_path / "c.txt"), "dst": str(tmp_path / "03_pending.txt"), "category": "업무/견적_계약", "status": "pending"},
+            {"op_id": "c2", "src": str(tmp_path / "d.txt"), "dst": str(tmp_path / "04_c2.txt"), "category": "일상/금융_영수증", "status": "committed"},
+            {"op_id": "u1", "src": str(tmp_path / "e.txt"), "dst": str(tmp_path / "05_undoing.txt"), "category": "일상/여행_예약", "status": "undoing"},
+            {"op_id": "c3", "src": str(tmp_path / "f.txt"), "dst": str(tmp_path / "06_c3.txt"), "category": "확인필요", "status": "committed"},
+            {"op_id": "unr", "src": str(tmp_path / "g.txt"), "dst": str(tmp_path / "07_unresolved.txt"), "category": "확인필요", "status": "unresolved"},
+            {"op_id": "c4", "src": str(tmp_path / "h.txt"), "dst": str(tmp_path / "08_c4.txt"), "category": "업무/개발_기술", "status": "committed"},
+            {"op_id": "c5", "src": str(tmp_path / "i.txt"), "dst": str(tmp_path / "09_c5.txt"), "category": "업무/공문_행정", "status": "committed"},
+        ]
+        history_path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in sample_records) + "\n",
+            encoding="utf-8",
+        )
+        recent = organizer.get_recent_committed_moves(history_path, limit=5)
+        assert [r["op_id"] for r in recent] == ["c5", "c4", "c3", "c2", "c1"], (
+            f"최신순 5건 필터링 오류: {[r['op_id'] for r in recent]}"
+        )
+        assert tray_app.format_recent_move_label(recent[0]) == "09_c5.txt — 업무/공문_행정"
+        assert tray_app.format_recent_move_label(recent[2]) == "06_c3.txt — 확인필요"
+
+        # limit=6이면 구버전 완료 기록도 포함됨
+        recent_all = organizer.get_recent_committed_moves(history_path, limit=6)
+        assert [r["op_id"] for r in recent_all] == ["c5", "c4", "c3", "c2", "c1", "old-legacy"]
+
+        # 3) reveal_file_in_os: 삭제/이동된 파일 -> 안내 알림 + 로그 + False, 존재하는 파일 -> 탐색기 선택 + 복사본 없음
+        missing_alerts: list[tuple[str, str]] = []
+        missing_path = tmp_path / "deleted.pdf"
+        ok_missing = tray_app.reveal_file_in_os(
+            missing_path,
+            notify_fn=lambda t, m: missing_alerts.append((t, m)),
+            log_path=log_path,
+        )
+        assert ok_missing is False
+        assert missing_alerts == [(tray_app.NOTIFICATION_TITLE, tray_app.MISSING_FILE_MESSAGE)]
+        assert tray_app.MISSING_FILE_MESSAGE in log_path.read_text(encoding="utf-8")
+
+        existing_path = tmp_path / "견적서.pdf"
+        existing_path.write_text("dummy", encoding="utf-8")
+        with patch("tray_app.subprocess.Popen") as mock_popen:
+            ok_exist = tray_app.reveal_file_in_os(
+                existing_path,
+                notify_fn=lambda t, m: missing_alerts.append((t, m)),
+                log_path=log_path,
+            )
+        assert ok_exist is True
+        assert mock_popen.call_count == 1
+        assert len(list(tmp_path.glob("*견적서*"))) == 1, "탐색기 선택 시 복사본이 생기면 안 됨"
+
+        # 4) 알림 포맷 (count / detail / off)
+        one_rec = [{"dst": str(tmp_path / "견적서.pdf"), "category": "업무/견적_계약", "status": "committed"}]
+        two_recs = one_rec + [{"dst": str(tmp_path / "영수증.pdf"), "category": "일상/금융_영수증", "status": "committed"}]
+        assert tray_app.format_move_notification(one_rec, "count") == "1개 파일 정리 완료 · 트레이에서 확인"
+        assert tray_app.format_move_notification(one_rec, "detail") == "견적서.pdf → 업무/견적_계약"
+        assert tray_app.format_move_notification(two_recs, "detail") == "2개 파일 정리 완료 · 트레이에서 확인"
+        assert tray_app.format_move_notification(one_rec, "off") is None
+
+        # 5) 장시간 개별 파일 처리 중에도 같은 묶음이 여러 알림으로 쪼개지지 않는지 검증
+        sent_notifications: list[tuple[str, str]] = []
+        menu_refreshes = [0]
+        batcher = tray_app.MoveNotificationBatcher(
+            mode="count",
+            debounce_seconds=0.08,
+            notify_fn=lambda t, m: sent_notifications.append((t, m)),
+            on_committed_fn=lambda: menu_refreshes.__setitem__(0, menu_refreshes[0] + 1),
+        )
+        try:
+            batcher.begin_activity()
+            batcher.record_committed({"dst": str(tmp_path / "f1.txt"), "category": "업무/기획_보고", "status": "committed"})
+            # pending 기록은 무시되어야 함
+            batcher.record_committed({"dst": str(tmp_path / "f_pending.txt"), "category": "업무/기획_보고", "status": "pending"})
+            # debounce(0.08s)보다 긴 처리 시간(0.16s) 시뮬레이션
+            time.sleep(0.16)
+            assert sent_notifications == [], f"활성 작업 진행 중에 알림이 먼저 쪼개져 나가면 안 됨: {sent_notifications}"
+            batcher.record_committed({"dst": str(tmp_path / "f2.txt"), "category": "일상/금융_영수증", "status": "committed"})
+            batcher.end_activity()
+            time.sleep(0.18)
+            assert sent_notifications == [
+                (tray_app.NOTIFICATION_TITLE, "2개 파일 정리 완료 · 트레이에서 확인")
+            ], f"장시간 묶음 알림 결과 오류: {sent_notifications}"
+            assert menu_refreshes[0] == 2
+        finally:
+            batcher.stop()
+
+        # 6) 실제 run_once(dry_run=True vs False) + Undo 후 최근 목록에서 즉시 제거 확인
+        watch_dir = tmp_path / "watch"
+        target_root = tmp_path / "sorted"
+        watch_dir.mkdir()
+        target_root.mkdir()
+        run_hist = tmp_path / "run_history.jsonl"
+
+        cfg = json.loads(json.dumps(base_cfg))
+        cfg["watch_dir"] = str(watch_dir)
+        cfg["target_root"] = str(target_root)
+        cfg["ollama"]["enabled"] = False
+        cfg["embedding"]["enabled"] = False
+        cfg["ocr"]["enabled"] = False
+
+        (watch_dir / "견적서_샘플.txt").write_text("견적서\n공급가액 100,000원\n합계금액 110,000원\n", encoding="utf-8")
+        (watch_dir / "영수증_샘플.txt").write_text("영수증\n승인번호 123456\n결제금액 15,000원\n", encoding="utf-8")
+
+        clf = organizer.HybridClassifier(cfg, force_no_ai=True)
+        dry_notifs: list[tuple[str, str]] = []
+        dry_batcher = tray_app.MoveNotificationBatcher(
+            mode="detail",
+            debounce_seconds=0.05,
+            notify_fn=lambda t, m: dry_notifs.append((t, m)),
+        )
+        try:
+            organizer.run_once(
+                cfg,
+                clf,
+                run_hist,
+                dry_run=True,
+                on_committed=dry_batcher.record_committed,
+                on_batch_start=dry_batcher.begin_activity,
+                on_batch_end=dry_batcher.end_activity,
+            )
+            time.sleep(0.12)
+            assert dry_notifs == [], f"미리보기에서는 완료 알림이 나가면 안 됨: {dry_notifs}"
+        finally:
+            dry_batcher.stop()
+
+        live_notifs: list[tuple[str, str]] = []
+        live_batcher = tray_app.MoveNotificationBatcher(
+            mode="detail",
+            debounce_seconds=0.05,
+            notify_fn=lambda t, m: live_notifs.append((t, m)),
+        )
+        try:
+            organizer.run_once(
+                cfg,
+                clf,
+                run_hist,
+                dry_run=False,
+                on_committed=live_batcher.record_committed,
+                on_batch_start=live_batcher.begin_activity,
+                on_batch_end=live_batcher.end_activity,
+            )
+            time.sleep(0.15)
+            assert live_notifs == [
+                (tray_app.NOTIFICATION_TITLE, "2개 파일 정리 완료 · 트레이에서 확인")
+            ], f"일괄 정리 묶음 알림 오류: {live_notifs}"
+        finally:
+            live_batcher.stop()
+
+        recent_before_undo = organizer.get_recent_committed_moves(run_hist, limit=5)
+        assert len(recent_before_undo) == 2
+
+        # 7) 실제 이동 이력(category 필드 없음)에서 dst + target_root로 실제 분류 폴더가 표시되는지 검증
+        assert all("category" not in r for r in recent_before_undo)
+        labels = [tray_app.format_recent_move_label(r, target_root=target_root) for r in recent_before_undo]
+        assert any("업무/견적_계약" in lb for lb in labels), f"실제 폴더가 표시되어야 함: {labels}"
+        assert any("일상/금융_영수증" in lb for lb in labels), f"실제 폴더가 표시되어야 함: {labels}"
+        assert not any("확인필요" in lb for lb in labels), f"분류된 파일이 확인필요로 표시되면 안 됨: {labels}"
+
+        # 단건 detail 알림도 실제 이동 이력(category 없음)에서 실제 폴더를 표시해야 함
+        single_rec = next(r for r in recent_before_undo if "견적서_샘플" in r["dst"])
+        detail_msg = tray_app.format_move_notification([single_rec], "detail", target_root=target_root)
+        assert detail_msg is not None and "→ 업무/견적_계약" in detail_msg, (
+            f"상세 알림에 실제 분류 폴더가 표시되어야 함: {detail_msg}"
+        )
+
+        # 8) 파일 분류/이동 잠금(_acquire_state_lock)이 점유된 상태에서도 최근 목록 조회가 막히지 않아야 함
+        import threading
+
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_state_lock() -> None:
+            with organizer._acquire_state_lock(run_hist):
+                lock_acquired.set()
+                release_lock.wait(timeout=3.0)
+
+        holder = threading.Thread(target=_hold_state_lock, daemon=True)
+        holder.start()
+        assert lock_acquired.wait(timeout=2.0)
+        try:
+            t0 = time.monotonic()
+            non_blocking_recent = organizer.get_recent_committed_moves(run_hist, limit=5)
+            elapsed = time.monotonic() - t0
+            assert len(non_blocking_recent) == 2
+            assert elapsed < 0.25, f"잠금 점유 중 최근 목록 조회가 블로킹됨: {elapsed:.3f}s"
+        finally:
+            release_lock.set()
+            holder.join(timeout=2.0)
+
+        # Undo 실행 후 오래된 경로가 최근 정리 목록에서 사라져야 함
+        organizer.run_undo(run_hist, undo_all=False)
+        recent_after_undo = organizer.get_recent_committed_moves(run_hist, limit=5)
+        assert len(recent_after_undo) == 0, f"Undo 후 되돌린 기록이 최근 목록에 남으면 안 됨: {recent_after_undo}"
+
+    print("[트레이 최근 정리 5건 + 탐색기 선택 + 묶음 이동 완료 알림 테스트 통과]")
 
 
 if __name__ == "__main__":
